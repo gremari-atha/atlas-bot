@@ -1,0 +1,27 @@
+{
+  "name": "atlas-bot",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "node scripts/build.mjs",
+    "start": "node dist/bundle/index.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "js-toml": "^1.1.2",
+    "playwright": "^1.61.1",
+    "winston": "^3.19.0",
+    "winston-daily-rotate-file": "^5.0.0",
+    "ws": "^8.21.0",
+    "yoctocolors": "^2.1.2"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.1",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^26.0.1",
+    "@types/ws": "^8.18.1",
+    "@vercel/ncc": "^0.44.0",
+    "tsx": "^4.22.4",
+    "typescript": "^6.0.3"
+  }
+}

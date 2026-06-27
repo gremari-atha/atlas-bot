@@ -1,0 +1,65 @@
+[app]
+api_http_url = "https://api.volve-capital.com" # Full HTTP/HTTPS API URL.
+api_websocket_url = "wss://api.volve-capital.com" # Full WS/WSS WebSocket URL.
+name = "CHANGE_THIS_TO_YOUR_DESIRED_BOT_NAME"
+max_concurrent_tasks = 3
+task_timeout_ms = 300000
+headless = false # false = headed browser, true = headless browser
+
+# --- CIRCUIT BREAKER CONFIGURATION ---
+# circuit_breaker_threshold: Jumlah kegagalan tugas berturut-turut pada suatu modul sebelum sirkuit trip (putus).
+# circuit_breaker_reset_ms: Durasi penguncian modul (dalam milidetik) sebelum modul dicoba dijalankan kembali (default: 30 menit).
+# circuit_breaker_threshold = 5
+# circuit_breaker_reset_ms = 1800000
+
+[api]
+app_id = "CHANGE_THIS_TO_YOUR_APP_ID"
+app_secret = "CHANGE_THIS_TO_YOUR_APP_PASSWORD"
+
+[connector]
+enabled = true # DO NOT CHANGE THIS LINE
+
+[logger]
+level = "info"
+
+# THIS IS EXAMPLE TO USE SHOPEE ORDER MODULE, CAN RUN MULTIPLE SHOPEE ORDER MODULE.
+[[modules]]
+module = "shopee-order"
+name = "CHANGE_TO_YOUR_DESIRED_NAME_FOR_THIS_MODULE. usually same as your shopee shop name"
+recycle_interval = 30
+loginKey = "CHANGE_TO_YOUR_SHOPEE_LOGINKEY"
+password = "CHANGE_TO_YOUR_SHOPEE_PASSWORD"
+message_before = [
+"""
+MESSAGE TO SEND BEFORE THE ACCOUNT.
+
+IT SUPPORT MULTILINE AND EMOJI 👍
+"""
+]
+message_after = [
+"""
+MESSAGE TO SEND AFTER THE ACCOUNT.
+
+IT SUPPORT MULTILINE AND EMOJI 👍
+"""
+]
+message_fallback = "MESSAGE TO SEND IF THE APP ERROR AND SUPPORT EMOJI 👍"
+auto_reply_chat = false
+reply_messages = ["Halo kak! Terima kasih sudah berbelanja.", "Pesanan Anda sedang kami proses ya."]
+follow_up = false
+follow_up_interval_days = 1
+follow_up_messages = ["Halo kak! Pesanan sudah kami kirimkan ya.", "Semoga barangnya sampai dengan selamat dan kakak menyukainya! 😊"]
+
+
+# THIS IS EXAMPLE TO USE NETFLIX MODULE, JUST RUN 1 NETFLIX MODULE EACH BOT INSTANCE.
+[[modules]]
+module = "netflix"
+name = "netflix"
+# Daftar Algoritma Generate Password yang bisa dipakai:
+# "random" = huruf acak tanpa angka
+# "wordNumber" = huruf diikuti angka
+# "repeatWord" = huruf random yang diulang, misal: dohdoh, fijkfijk
+# "list" = generate berdasarkan list, wajib ada config password_list
+new_password_algorithm = "wordNumber"
+new_password_length = 6
+# password_list = ["password_1", "password_2"]
