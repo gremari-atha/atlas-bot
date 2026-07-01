@@ -3,6 +3,10 @@
  */
 
 import { randomUUID } from "node:crypto";
+import {
+  getModuleFactory,
+  getRegisteredModuleNames,
+} from "../modules/index.js";
 import type { AppConfig } from "../types/config.type.js";
 import type { TaskRow } from "../types/database.type.js";
 import type { Task, TaskInput, TaskSource } from "../types/task.type.js";
@@ -17,6 +21,7 @@ import {
   recycleGlobalBrowser,
   waitForBrowserReady,
 } from "../utils/browser.js";
+import type { AuthCredentials } from "./auth.js";
 import type { BaseModule } from "./BaseModule.js";
 import type { Database } from "./Database.js";
 import type { EventBus } from "./EventBus.js";
@@ -55,16 +60,25 @@ export class TaskManager {
   private recycleIntervalId: NodeJS.Timeout | null = null;
   private isRecycling: boolean = false;
 
+  // Standby & Reload state
+  private isStandby = false;
+  private authCredentials!: AuthCredentials;
+  private apiBaseUrl!: string;
+
   constructor(
     config: AppConfig,
     db: Database,
     logger: Logger,
     eventBus: EventBus,
+    authCredentials: AuthCredentials,
+    apiBaseUrl: string,
   ) {
     this.config = config;
     this.db = db;
     this.logger = logger;
     this.eventBus = eventBus;
+    this.authCredentials = authCredentials;
+    this.apiBaseUrl = apiBaseUrl;
   }
 
   /**
@@ -341,6 +355,10 @@ export class TaskManager {
    */
   private async processTasks(): Promise<void> {
     if (!this.isRunning) return;
+
+    if (this.isStandby) {
+      return;
+    }
 
     // Pause task processing during browser recycle
     if (this.isRecycling) {
@@ -724,6 +742,19 @@ export class TaskManager {
     await recycleGlobalBrowser();
     this.logger.info("Browser recycled successfully");
 
+    // Run SQLite database VACUUM to reclaim disk space
+    try {
+      this.logger.info(
+        "Running SQLite database VACUUM to reclaim disk space...",
+      );
+      this.db.exec("VACUUM;");
+      this.logger.info("SQLite database VACUUM completed successfully");
+    } catch (err) {
+      this.logger.error(
+        `Failed to vacuum SQLite database: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
     // 5. Resume operations
     this.isBrowserAvailable = true;
     this.isRecycling = false;
@@ -757,5 +788,174 @@ export class TaskManager {
       maxConcurrentTasks: this.config.app.max_concurrent_tasks,
       registeredModules: Array.from(this.modules.keys()),
     };
+  }
+
+  /**
+   * Get active config
+   */
+  getConfig(): AppConfig {
+    return this.config;
+  }
+
+  /**
+   * Set standby mode (stop loops, cancel pending tasks, close browser)
+   */
+  async setStandby(standby: boolean): Promise<void> {
+    if (this.isStandby === standby) return;
+    this.isStandby = standby;
+
+    if (standby) {
+      this.logger.warn(
+        "Bot entering STANDBY mode. Stopping all loop schedulers...",
+      );
+
+      // 1. Stop all loops
+      for (const instanceId of this.loopRunning.keys()) {
+        this.stopLoopModule(instanceId);
+      }
+
+      // 2. Mark pending tasks as FAILED
+      this.db.run(
+        `UPDATE sys_tasks SET status = 'FAILED', error = 'Bot is in standby mode' WHERE status = 'PENDING'`,
+      );
+
+      // 3. Close browser
+      await closeGlobalBrowser();
+    } else {
+      this.logger.info(
+        "Bot exiting STANDBY mode. Resuming all loop schedulers...",
+      );
+      // Restart loop modules
+      for (const [instanceId, module] of this.modules) {
+        if (module.instance.executeLoop) {
+          this.startLoopModule(instanceId, module);
+        }
+      }
+    }
+  }
+
+  /**
+   * Update active configuration and hot-reload modules
+   */
+  async updateConfig(newConfig: AppConfig): Promise<void> {
+    this.logger.info("Updating configuration and hot-reloading modules...");
+
+    // 1. Stop all loops
+    const loopModuleIds = Array.from(this.loopRunning.keys());
+    for (const instanceId of loopModuleIds) {
+      this.stopLoopModule(instanceId);
+    }
+
+    // 2. Wait for running tasks to complete (max 5 seconds)
+    const reloadStartTime = Date.now();
+    while (this.runningTasks.size > 0 && Date.now() - reloadStartTime < 5000) {
+      this.logger.debug(
+        `Waiting for ${this.runningTasks.size} tasks to complete before hot-reload...`,
+      );
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    // 3. Save session data & graceful stop all modules, then unregister
+    for (const [instanceId, { instance }] of this.modules) {
+      try {
+        await instance.saveAllSessions();
+        await instance.stop();
+      } catch (err) {
+        this.logger.error(
+          `Error stopping module ${instanceId} on reload: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      this.unregisterModule(instanceId);
+    }
+
+    // 4. Update the active config reference
+    this.config = newConfig;
+
+    // 5. Re-instantiate and register new modules
+    const registeredNames = getRegisteredModuleNames();
+    for (const moduleConfig of newConfig.modules) {
+      const factory = getModuleFactory(moduleConfig.module);
+      if (!factory) {
+        this.logger.error(
+          `Module factory not found on reload: ${moduleConfig.module}`,
+        );
+        continue;
+      }
+
+      const instance = factory(
+        {
+          db: this.db,
+          logger: this.logger,
+          eventBus: this.eventBus,
+          taskManager: this,
+          apiBaseUrl: this.apiBaseUrl,
+          authCredentials: this.authCredentials,
+        },
+        moduleConfig.name,
+        moduleConfig,
+      );
+
+      // Re-initialize and setup schema
+      try {
+        await instance.setupSchema();
+        await instance.init();
+      } catch (err) {
+        this.logger.error(
+          `Failed to initialize module ${moduleConfig.name} on reload: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      // Register new instance
+      this.registerModule(
+        moduleConfig.name,
+        instance,
+        moduleConfig.module,
+        (moduleConfig.loop_interval as number | undefined) ||
+          (moduleConfig.recycle_interval as number | undefined),
+      );
+
+      // Restart loop if not in standby
+      if (instance.executeLoop && !this.isStandby) {
+        const registered = this.modules.get(moduleConfig.name);
+        if (registered) {
+          this.startLoopModule(moduleConfig.name, registered);
+        }
+      }
+    }
+
+    this.logger.info("Dynamic configuration hot-reload completed successfully");
+  }
+
+  /**
+   * Interactive user input promise resolver
+   */
+  async waitForUserInput(
+    taskId: string,
+    type: "confirm" | "boolean" | "select" | "text" | "number",
+    prompt: string,
+    options?: string[],
+  ): Promise<any> {
+    this.logger.warn(
+      `Task ${taskId} is waiting for user input [type=${type}]: ${prompt}`,
+    );
+
+    // Emit event to Connector which forwards it over WebSocket
+    this.eventBus.emit("socket:send", {
+      event: "command:input-request",
+      data: {
+        commandId: taskId,
+        type,
+        prompt,
+        options,
+      },
+    });
+
+    // Wait for response via event bus
+    return new Promise((resolve) => {
+      const handler = (value: any) => {
+        resolve(value);
+      };
+      this.eventBus.once(`command:input:${taskId}`, handler);
+    });
   }
 }

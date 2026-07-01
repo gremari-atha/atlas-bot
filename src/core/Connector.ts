@@ -11,7 +11,8 @@ import type {
   TaskDoneData,
 } from "../types/connector.type.js";
 import type { TaskInput, TaskSource } from "../types/task.type.js";
-import type { AuthCredentials } from "./auth.js";
+import { type AuthCredentials, authHeaders } from "./auth.js";
+import { ConfigLoader } from "./ConfigLoader.js";
 import type { Database } from "./Database.js";
 import type { EventBus } from "./EventBus.js";
 import type { Logger } from "./Logger.js";
@@ -30,6 +31,7 @@ export class Connector {
   private socketBaseUrl: string;
   private appName: string;
   private config: ConnectorConfig;
+  private appConfig: AppConfig;
   private authCredentials: AuthCredentials;
   private db: Database;
   private taskManager: TaskManager;
@@ -57,6 +59,7 @@ export class Connector {
     this.socketBaseUrl = config.app.api_websocket_url;
     this.appName = config.app.name;
     this.config = config.connector;
+    this.appConfig = config;
     this.authCredentials = authCredentials;
     this.db = db;
     this.taskManager = taskManager;
@@ -87,7 +90,7 @@ export class Connector {
       }
 
       const wsUrl = new URL(this.socketBaseUrl);
-      wsUrl.searchParams.set("token", this.authCredentials.token);
+      wsUrl.searchParams.set("token", this.authCredentials.apiKey);
       wsUrl.searchParams.set("connection_name", this.appName);
       wsUrl.searchParams.set("connection_type", "BOT");
 
@@ -158,6 +161,27 @@ export class Connector {
                 break;
               case "get_status":
                 this.handleGetStatus(data);
+                break;
+              case "bot:config-request":
+                this.handleConfigRequest();
+                break;
+              case "bot:config-update":
+                this.handleConfigUpdate(data);
+                break;
+              case "bot:standby":
+                this.handleStandby(true);
+                break;
+              case "bot:resume":
+                this.handleStandby(false);
+                break;
+              case "bot:restart":
+                this.handleRestart();
+                break;
+              case "command:input-response":
+                this.eventBus.emit(
+                  `command:input:${data.commandId}`,
+                  data.value,
+                );
                 break;
               case "subscribe-event-ack":
               case "unsubscribe-event-ack":
@@ -434,6 +458,136 @@ export class Connector {
         );
       }
     });
+
+    // Listen for log:new to stream bot logs over WS in real-time
+    this.eventBus.on<{ level: string; message: string; timestamp: string }>(
+      "log:new",
+      (logData) => {
+        if (this.socket && this.isConnected) {
+          this.socket.send(
+            JSON.stringify({
+              event: "bot:log",
+              data: logData,
+            }),
+          );
+        }
+      },
+    );
+  }
+
+  private handleConfigRequest(): void {
+    if (this.socket && this.isConnected) {
+      this.socket.send(
+        JSON.stringify({
+          event: "bot:config-response",
+          data: {
+            config: this.taskManager.getConfig(),
+          },
+        }),
+      );
+      this.logger.info("Sent config response to server");
+    }
+  }
+
+  private async handleConfigUpdate(data: { config: AppConfig }): Promise<void> {
+    try {
+      this.logger.info(
+        "Received config-update from server, merging and writing to config.toml...",
+      );
+
+      const loader = new ConfigLoader();
+      const currentConfig = loader.load();
+
+      // Merge new config with read-only properties
+      const mergedConfig: AppConfig = {
+        ...data.config,
+        app: {
+          ...data.config.app,
+          name: currentConfig.app.name,
+          api_http_url: currentConfig.app.api_http_url,
+          api_websocket_url: currentConfig.app.api_websocket_url,
+        },
+        api: {
+          ...currentConfig.api,
+        },
+      };
+
+      // Save config to file
+      loader.save(mergedConfig);
+      this.logger.info("config.toml updated successfully");
+
+      // Hot reload TaskManager
+      await this.taskManager.updateConfig(mergedConfig);
+
+      // Reply with new config
+      this.handleConfigRequest();
+    } catch (err) {
+      this.logger.error(
+        `Failed to apply config update: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async handleStandby(standby: boolean): Promise<void> {
+    try {
+      await this.taskManager.setStandby(standby);
+      const status = standby ? "STANDBY" : "ACTIVE";
+      if (this.socket && this.isConnected) {
+        this.socket.send(
+          JSON.stringify({
+            event: "bot:status-change",
+            data: {
+              botName: this.appName,
+              status,
+            },
+          }),
+        );
+      }
+    } catch (err) {
+      this.logger.error(
+        `Failed to change standby state: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async handleRestart(): Promise<void> {
+    try {
+      this.logger.warn("Received restart command, shutting down bot...");
+
+      if (this.socket && this.isConnected) {
+        this.socket.send(
+          JSON.stringify({
+            event: "bot:restart-ack",
+            data: { success: true },
+          }),
+        );
+      }
+
+      await new Promise((r) => setTimeout(r, 1000));
+
+      this.disconnect();
+      await this.taskManager.stop();
+      await this.db.close();
+
+      this.logger.warn("Exiting process for PM2 to restart...");
+      process.exit(0);
+    } catch (err) {
+      this.logger.error(
+        `Failed to restart bot: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  sendConfigSync(config: AppConfig): void {
+    if (this.socket && this.isConnected) {
+      this.socket.send(
+        JSON.stringify({
+          event: "bot:config-sync",
+          data: { config },
+        }),
+      );
+      this.logger.info("Synced local config.toml changes with server");
+    }
   }
 
   /**
@@ -452,11 +606,7 @@ export class Connector {
       // Send status via fetch API
       const response = await fetch(payload.statusEndpoint, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `VC ${this.authCredentials.token}`,
-          "x-tenant-id": this.authCredentials.tenantId,
-        },
+        headers: authHeaders(this.authCredentials),
         body: JSON.stringify(status),
       });
 

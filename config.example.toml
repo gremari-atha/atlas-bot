@@ -13,8 +13,7 @@ headless = false # false = headed browser, true = headless browser
 # circuit_breaker_reset_ms = 1800000
 
 [api]
-app_id = "CHANGE_THIS_TO_YOUR_APP_ID"
-app_secret = "CHANGE_THIS_TO_YOUR_APP_PASSWORD"
+api_key = "CHANGE_THIS_TO_YOUR_API_KEY"
 
 [connector]
 enabled = true # DO NOT CHANGE THIS LINE

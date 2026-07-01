@@ -2,8 +2,9 @@
  * Volve Capital Bot - Main Entry Point
  */
 
+import { watch } from "node:fs";
 import { resolve } from "node:path";
-import { type AuthCredentials, getAuthCredentials } from "./core/auth.js";
+import { type AuthCredentials } from "./core/auth.js";
 import { ConfigLoader } from "./core/ConfigLoader.js";
 import { Connector } from "./core/Connector.js";
 import { Database } from "./core/Database.js";
@@ -41,25 +42,24 @@ class Application {
       this.db.initSystemTables();
       console.log("Database initialized");
 
-      // 3. Get auth credentials (from DB or fetch from API)
-      this.authCredentials = await getAuthCredentials(
-        this.db,
-        this.apiBaseUrl,
-        this.config.api.app_id,
-        this.config.api.app_secret,
-      );
-      console.log("Auth credentials obtained");
+      // 3. Setup API credentials directly from config
+      this.authCredentials = {
+        apiKey: this.config.api.api_key,
+      };
+      console.log("Auth credentials initialized from config");
 
-      // 4. Initialize logger (no longer needs database)
+      // 4. Initialize logger
       this.logger = new Logger(
         this.config.logger,
         this.authCredentials,
         this.apiBaseUrl,
+        this.config.app.name,
       );
       this.logger.info(`Starting ${this.config.app.name}...`);
 
       // 5. Initialize event bus
       this.eventBus = new EventBus();
+      this.logger.setEventBus(this.eventBus);
       this.logger.info("EventBus initialized");
 
       // 6. Initialize task manager
@@ -68,6 +68,8 @@ class Application {
         this.db,
         this.logger,
         this.eventBus,
+        this.authCredentials,
+        this.apiBaseUrl,
       );
       this.logger.info("TaskManager initialized");
 
@@ -81,6 +83,29 @@ class Application {
         this.eventBus,
       );
       this.logger.info("Connector initialized");
+
+      // Setup local config.toml watcher for Scenario A (bidirectional sync)
+      const configPath = resolve(getProjectRoot(), "config.toml");
+      let watchTimeout: NodeJS.Timeout | null = null;
+      watch(configPath, (event) => {
+        if (event === "change") {
+          if (watchTimeout) clearTimeout(watchTimeout);
+          watchTimeout = setTimeout(async () => {
+            try {
+              this.logger.info(
+                "Local config.toml change detected. Reloading...",
+              );
+              const newConfig = configLoader.load();
+              await this.taskManager.updateConfig(newConfig);
+              this.connector.sendConfigSync(newConfig);
+            } catch (err) {
+              this.logger.error(
+                `Failed to reload config from file watch: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }, 500);
+        }
+      });
 
       // 8. Connect to external server (if enabled)
       if (this.config.connector.enabled) {

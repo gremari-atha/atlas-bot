@@ -2,7 +2,7 @@
  * ConfigLoader - Load and validate TOML configuration
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { load as parseToml } from "js-toml";
 import type {
@@ -168,17 +168,12 @@ export class ConfigLoader {
 
     const section = api as Record<string, unknown>;
 
-    if (typeof section.app_id !== "string" || !section.app_id) {
-      throw new Error("[api.app_id] is required");
-    }
-
-    if (typeof section.app_secret !== "string" || !section.app_secret) {
-      throw new Error("[api.app_secret] is required");
+    if (typeof section.api_key !== "string" || !section.api_key) {
+      throw new Error("[api.api_key] is required");
     }
 
     return {
-      app_id: section.app_id,
-      app_secret: section.app_secret,
+      api_key: section.api_key,
     };
   }
 
@@ -267,5 +262,80 @@ export class ConfigLoader {
         name: m.name,
       } as ModuleConfig;
     });
+  }
+
+  /**
+   * Save configuration to TOML file
+   */
+  save(config: AppConfig): void {
+    const tomlContent = this.stringifyToml(config);
+    writeFileSync(this.configPath, tomlContent, "utf-8");
+    this.config = config;
+  }
+
+  /**
+   * Simple and robust TOML stringifier for AppConfig
+   */
+  private stringifyToml(config: AppConfig): string {
+    let toml = "";
+
+    // 1. Write [app] section
+    if (config.app) {
+      toml += "[app]\n";
+      for (const [key, value] of Object.entries(config.app)) {
+        if (value !== undefined) {
+          toml += `${key} = ${JSON.stringify(value)}\n`;
+        }
+      }
+      toml += "\n";
+    }
+
+    // 2. Write [api] section
+    if (config.api) {
+      toml += "[api]\n";
+      for (const [key, value] of Object.entries(config.api)) {
+        if (value !== undefined) {
+          toml += `${key} = ${JSON.stringify(value)}\n`;
+        }
+      }
+      toml += "\n";
+    }
+
+    // 3. Write [connector] section
+    if (config.connector) {
+      toml += "[connector]\n";
+      for (const [key, value] of Object.entries(config.connector)) {
+        if (value !== undefined) {
+          toml += `${key} = ${JSON.stringify(value)}\n`;
+        }
+      }
+      toml += "\n";
+    }
+
+    // 4. Write [logger] section
+    if (config.logger) {
+      toml += "[logger]\n";
+      for (const [key, value] of Object.entries(config.logger)) {
+        if (value !== undefined) {
+          toml += `${key} = ${JSON.stringify(value)}\n`;
+        }
+      }
+      toml += "\n";
+    }
+
+    // 5. Write [[modules]] array
+    if (Array.isArray(config.modules)) {
+      for (const mod of config.modules) {
+        toml += "[[modules]]\n";
+        for (const [key, value] of Object.entries(mod)) {
+          if (value !== undefined) {
+            toml += `${key} = ${JSON.stringify(value)}\n`;
+          }
+        }
+        toml += "\n";
+      }
+    }
+
+    return toml;
   }
 }

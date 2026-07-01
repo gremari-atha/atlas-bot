@@ -249,6 +249,33 @@ export abstract class BaseModule {
   }
 
   /**
+   * Wait for user input from dashboard
+   */
+  protected async waitForUserInput(
+    taskId: string,
+    type: "confirm" | "boolean" | "select" | "text" | "number",
+    prompt: string,
+    options?: string[],
+  ): Promise<any> {
+    return this.taskManager.waitForUserInput(taskId, type, prompt, options);
+  }
+
+  /**
+   * Send log specifically for a running task to the progress page
+   */
+  protected sendTaskLog(taskId: string, message: string): void {
+    this.logger.info(`[Task ${taskId}] ${message}`);
+    this.eventBus.emit("socket:send", {
+      event: "command:log",
+      data: {
+        commandId: taskId,
+        message,
+        timestamp: new Date().toISOString(),
+      },
+    });
+  }
+
+  /**
    * Emit an event with module prefix
    */
   protected emitEvent(eventName: string, data?: unknown): void {

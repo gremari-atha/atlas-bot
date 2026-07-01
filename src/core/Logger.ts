@@ -20,6 +20,7 @@ import type {
 } from "../types/logger.type.js";
 import { getProjectRoot } from "../utils/path.js";
 import { type AuthCredentials, authHeaders } from "./auth.js";
+import type { EventBus } from "./EventBus.js";
 
 const { combine, timestamp, printf, errors } = format;
 
@@ -28,16 +29,20 @@ export class Logger {
   private instanceId: string | null;
   private authCredentials: AuthCredentials;
   private baseApiUrl: string;
+  private botName: string;
+  private eventBus: EventBus | null = null;
 
   constructor(
     config: LoggerConfig,
     authCredentials: AuthCredentials,
     baseApiUrl: string,
+    botName: string,
     instanceId?: string,
   ) {
     this.instanceId = instanceId || null;
     this.authCredentials = authCredentials;
     this.baseApiUrl = baseApiUrl;
+    this.botName = botName;
 
     // Ensure log directory exists
     const logDir = resolve(getProjectRoot(), "storage", "logs");
@@ -107,9 +112,20 @@ export class Logger {
       { level: this.winston.level as LogLevel },
       this.authCredentials,
       this.baseApiUrl,
+      this.botName,
       instanceId,
     );
+    if (this.eventBus) {
+      childLogger.setEventBus(this.eventBus);
+    }
     return childLogger;
+  }
+
+  /**
+   * Inject EventBus instance
+   */
+  setEventBus(eventBus: EventBus): void {
+    this.eventBus = eventBus;
   }
 
   debug(
@@ -159,52 +175,41 @@ export class Logger {
       ...context,
     });
 
-    if (logToDbOptions) {
-      this.sendLogToDb(
-        logToDbOptions.level,
-        logToDbOptions.context,
-        logToDbOptions.customMessage || message,
-      );
+    if (level !== "debug") {
+      const formattedMessage = instanceId
+        ? `[${instanceId}] ${message}`
+        : message;
+
+      // 1. Stream via EventBus for real-time WS
+      if (this.eventBus) {
+        this.eventBus.emit("log:new", {
+          level,
+          message: formattedMessage,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      // 2. Send to TimescaleDB via HTTP REST API (fire-and-forget)
+      this.sendLogToServer(level, formattedMessage);
     }
   }
 
-  private async sendLogToDb(
-    level: string,
-    context: string,
-    message: string,
-    stack?: string,
-  ) {
-    try {
-      const headers = authHeaders(this.authCredentials);
-      const url = new URL("log", this.baseApiUrl).href;
+  private sendLogToServer(level: string, message: string) {
+    const headers = authHeaders(this.authCredentials);
+    const url = new URL("bot/log", this.baseApiUrl).href;
 
-      const res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          level,
-          context,
-          message,
-          stack,
-          created_at: new Date(),
-        }),
-      });
-
-      if (!res.ok) {
-        const data = (await res.json()) as { message?: string };
-        this.winston.log({
-          level: "error",
-          message: data.message || "Failed to Log to DB",
-          instanceId: "LogToDb",
-        });
-      }
-    } catch (err) {
-      this.winston.log({
-        level: "error",
-        message: `sendLogToDb network error: ${err instanceof Error ? err.message : "Unknown"}`,
-        instanceId: "LogToDb",
-      });
-    }
+    fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        botName: this.botName,
+        level,
+        message,
+        created_at: new Date().toISOString(),
+      }),
+    }).catch(() => {
+      // Fire-and-forget: silently ignore log delivery failures
+    });
   }
 
   /**
