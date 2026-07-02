@@ -6,9 +6,11 @@ import { randomUUID } from "node:crypto";
 import {
   getModuleFactory,
   getRegisteredModuleNames,
+  moduleSchemas,
 } from "../modules/index.js";
 import type { AppConfig } from "../types/config.type.js";
 import type { TaskRow } from "../types/database.type.js";
+import type { ModuleSchema } from "../types/module.type.js";
 import type { Task, TaskInput, TaskSource } from "../types/task.type.js";
 import {
   closeContext,
@@ -798,6 +800,13 @@ export class TaskManager {
   }
 
   /**
+   * Get registered module schemas
+   */
+  getModuleSchemas(): ModuleSchema[] {
+    return moduleSchemas;
+  }
+
+  /**
    * Set standby mode (stop loops, cancel pending tasks, close browser)
    */
   async setStandby(standby: boolean): Promise<void> {
@@ -874,6 +883,12 @@ export class TaskManager {
     // 5. Re-instantiate and register new modules
     const registeredNames = getRegisteredModuleNames();
     for (const moduleConfig of newConfig.modules) {
+      if (moduleConfig.enabled === false) {
+        this.logger.info(
+          `Module ${moduleConfig.name} (${moduleConfig.module}) is disabled, skipping reload.`,
+        );
+        continue;
+      }
       const factory = getModuleFactory(moduleConfig.module);
       if (!factory) {
         this.logger.error(

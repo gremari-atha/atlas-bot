@@ -287,7 +287,7 @@ export class Connector {
         data.module,
       );
       if (!result) {
-        this.logger.warn(`Module not found: ${data.module}`);
+        this.logger.error(`Module not found: ${data.module}`);
         this.emitTaskReject({
           taskId: data.taskId,
           message: `Module not found: ${data.module}`,
@@ -346,7 +346,7 @@ export class Connector {
       return;
     }
     this.socket.send(JSON.stringify({ event: "task-reject", data }));
-    this.logger.debug(`Emitted task-reject for ${data.taskId}`);
+    this.logger.info(`Emitted task-reject for ${data.taskId}: ${data.message}`);
   }
 
   /**
@@ -358,7 +358,7 @@ export class Connector {
       return;
     }
     this.socket.send(JSON.stringify({ event: "task-done", data }));
-    this.logger.debug(`Emitted task-done for ${data.taskId}: ${data.status}`);
+    this.logger.info(`Emitted task-done for ${data.taskId}: ${data.status}`);
   }
 
   private broadcastSocketStatus(): void {
@@ -482,10 +482,13 @@ export class Connector {
           event: "bot:config-response",
           data: {
             config: this.taskManager.getConfig(),
+            metadata: {
+              modules: this.taskManager.getModuleSchemas(),
+            },
           },
         }),
       );
-      this.logger.info("Sent config response to server");
+      this.logger.info("Sent config response with schemas to server");
     }
   }
 
@@ -583,7 +586,12 @@ export class Connector {
       this.socket.send(
         JSON.stringify({
           event: "bot:config-sync",
-          data: { config },
+          data: {
+            config,
+            metadata: {
+              modules: this.taskManager.getModuleSchemas(),
+            },
+          },
         }),
       );
       this.logger.info("Synced local config.toml changes with server");

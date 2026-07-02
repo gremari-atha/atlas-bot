@@ -4,7 +4,7 @@
 
 import { watch } from "node:fs";
 import { resolve } from "node:path";
-import { type AuthCredentials } from "./core/auth.js";
+import type { AuthCredentials } from "./core/auth.js";
 import { ConfigLoader } from "./core/ConfigLoader.js";
 import { Connector } from "./core/Connector.js";
 import { Database } from "./core/Database.js";
@@ -148,6 +148,12 @@ class Application {
     );
 
     for (const moduleConfig of this.config.modules) {
+      if (moduleConfig.enabled === false) {
+        this.logger.info(
+          `Module ${moduleConfig.name} (${moduleConfig.module}) is disabled, skipping load.`,
+        );
+        continue;
+      }
       const factory = getModuleFactory(moduleConfig.module);
 
       if (!factory) {

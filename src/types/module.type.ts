@@ -15,3 +15,24 @@ export type ModuleFactory = (
   instanceId: string,
   config: ModuleConfig,
 ) => import("../core/BaseModule.ts").BaseModule;
+
+export interface FieldSchema {
+  key: string;
+  label: string;
+  type:
+    | "text"
+    | "password"
+    | "textarea"
+    | "boolean"
+    | "number"
+    | "array"
+    | "select";
+  required?: boolean;
+  options?: { value: string; label: string }[];
+  defaultValue?: unknown;
+}
+
+export interface ModuleSchema {
+  module: string;
+  fields: FieldSchema[];
+}

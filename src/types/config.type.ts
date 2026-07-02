@@ -34,6 +34,7 @@ export interface ModuleConfig {
   module: string; // nama module yang tersedia di app
   name: string; // instance id (unique)
   loop_interval?: number; // interval untuk loop iteration (ms), default dari app config
+  enabled?: boolean; // toggle on/off module tanpa menghapus konfigurasi
   [key: string]: unknown; // module-specific config
 }
 
