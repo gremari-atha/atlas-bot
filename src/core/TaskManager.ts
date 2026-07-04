@@ -49,7 +49,7 @@ export class TaskManager {
 
   // Loop management state
   private loopTimeouts: Map<string, NodeJS.Timeout> = new Map();
-  private loopRunning: Map<string, boolean> = new Map();
+  private loopRunning: Map<string, string> = new Map();
 
   // Circuit breaker state
   private errorCounts: Map<string, number> = new Map();
@@ -206,14 +206,21 @@ export class TaskManager {
   private startLoopModule(instanceId: string, module: RegisteredModule): void {
     if (!module.instance.executeLoop) return;
 
+    // Stop existing loop if any to prevent duplicates
+    if (this.loopRunning.has(instanceId)) {
+      this.stopLoopModule(instanceId);
+    }
+
     const interval =
       module.loopInterval ?? this.config.app.default_loop_interval ?? 10000;
-    this.loopRunning.set(instanceId, true);
+    
+    // Generate a unique token for this loop instance
+    const loopToken = Math.random().toString(36).substring(2);
+    this.loopRunning.set(instanceId, loopToken);
 
     const runLoop = async () => {
-      // Check apakah loop masih aktif dan TaskManager masih running
-      if (!this.isRunning || !this.loopRunning.get(instanceId)) {
-        this.loopRunning.delete(instanceId);
+      // Check if this specific loop token is still the active one
+      if (!this.isRunning || this.loopRunning.get(instanceId) !== loopToken) {
         this.loopTimeouts.delete(instanceId);
         return;
       }
@@ -234,8 +241,8 @@ export class TaskManager {
         // Loop tetap berlanjut meski ada error
       }
 
-      // Schedule next loop SETELAH current loop selesai
-      if (this.isRunning && this.loopRunning.get(instanceId)) {
+      // Schedule next loop only if this token is still the active one
+      if (this.isRunning && this.loopRunning.get(instanceId) === loopToken) {
         const timeoutId = setTimeout(runLoop, interval);
         this.loopTimeouts.set(instanceId, timeoutId);
       }
@@ -250,8 +257,8 @@ export class TaskManager {
    * Stop loop for a specific module
    */
   private stopLoopModule(instanceId: string): void {
-    // Mark loop sebagai tidak aktif
-    this.loopRunning.set(instanceId, false);
+    // Mark loop sebagai tidak aktif by deleting the token
+    this.loopRunning.delete(instanceId);
 
     // Clear pending timeout jika ada
     const timeout = this.loopTimeouts.get(instanceId);
@@ -260,7 +267,6 @@ export class TaskManager {
       this.loopTimeouts.delete(instanceId);
     }
 
-    this.loopRunning.delete(instanceId);
     this.logger.info(`Loop stopped: ${instanceId}`);
   }
 
@@ -881,7 +887,7 @@ export class TaskManager {
     this.config = newConfig;
 
     // 5. Re-instantiate and register new modules
-    const registeredNames = getRegisteredModuleNames();
+    const _registeredNames = getRegisteredModuleNames();
     for (const moduleConfig of newConfig.modules) {
       if (moduleConfig.enabled === false) {
         this.logger.info(

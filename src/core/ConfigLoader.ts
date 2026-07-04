@@ -11,7 +11,7 @@ import type {
   ModuleConfig,
 } from "../types/config.type.js";
 import type { LogLevel } from "../types/logger.type.js";
-import { validateHttpUrl, validateWebsocketUrl } from "../utils/api-url.js";
+import { validateApiUrl } from "../utils/api-url.js";
 import { getProjectRoot } from "../utils/path.js";
 
 export class ConfigLoader {
@@ -139,10 +139,7 @@ export class ConfigLoader {
       throw new Error("[app.circuit_breaker_reset_ms] must be a number");
     }
 
-    const apiHttpUrl = validateHttpUrl((section.api_http_url as string) ?? "");
-    const apiWebsocketUrl = validateWebsocketUrl(
-      (section.api_websocket_url as string) ?? "",
-    );
+    const apiUrl = validateApiUrl((section.api_url as string) ?? "");
 
     return {
       name: section.name,
@@ -152,8 +149,7 @@ export class ConfigLoader {
       default_loop_interval: section.default_loop_interval as
         | number
         | undefined,
-      api_http_url: apiHttpUrl,
-      api_websocket_url: apiWebsocketUrl,
+      api_url: apiUrl,
       browser_recycle_interval_minutes:
         section.browser_recycle_interval_minutes as number | undefined,
       circuit_breaker_threshold: circuitBreakerThreshold,

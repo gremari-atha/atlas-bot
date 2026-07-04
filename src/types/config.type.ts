@@ -14,8 +14,7 @@ export interface AppConfig {
     task_timeout_ms: number;
     headless?: boolean;
     default_loop_interval?: number; // default interval untuk loop modules (ms)
-    api_http_url: string; // HTTP API base URL (for example https://api.volve-capital.com)
-    api_websocket_url: string; // WebSocket API base URL (for example wss://api.volve-capital.com)
+    api_url: string; // Base URL untuk API (contoh: https://api.volve-capital.com)
     browser_recycle_interval_minutes?: number; // interval untuk global browser recycle (menit), default 60
     circuit_breaker_threshold?: number; // threshold kegagalan sirkuit, default 5
     circuit_breaker_reset_ms?: number; // waktu reset sirkuit (ms), default 30 menit

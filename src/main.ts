@@ -34,7 +34,7 @@ class Application {
       this.config = configLoader.load();
       console.log(`Configuration loaded: ${this.config.app.name}`);
       configureBrowserLaunchOptions({ headless: this.config.app.headless });
-      this.apiBaseUrl = this.config.app.api_http_url;
+      this.apiBaseUrl = this.config.app.api_url;
 
       // 2. Initialize database
       const dbPath = resolve(getProjectRoot(), "storage", "database.sqlite");

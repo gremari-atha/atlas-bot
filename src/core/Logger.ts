@@ -164,7 +164,7 @@ export class Logger {
     level: LogLevel,
     message: string,
     context?: LogContext,
-    logToDbOptions?: LogToDbOptions,
+    _logToDbOptions?: LogToDbOptions,
   ): void {
     const instanceId = context?.instanceId || this.instanceId;
 

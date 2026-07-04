@@ -68,7 +68,7 @@ export class NetflixTesterModule extends BaseModule {
       this.moduleConfig.password_list,
     );
 
-    const contextName = `${sanitizeEmail(email)}`;
+    const _contextName = `${sanitizeEmail(email)}`;
     this.logger.info(`Memulai simulasi ganti password netflix ${email}`);
 
     // Simulasi Delay

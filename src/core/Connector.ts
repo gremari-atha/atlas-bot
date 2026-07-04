@@ -31,7 +31,6 @@ export class Connector {
   private socketBaseUrl: string;
   private appName: string;
   private config: ConnectorConfig;
-  private appConfig: AppConfig;
   private authCredentials: AuthCredentials;
   private db: Database;
   private taskManager: TaskManager;
@@ -56,10 +55,14 @@ export class Connector {
     logger: Logger,
     eventBus: EventBus,
   ) {
-    this.socketBaseUrl = config.app.api_websocket_url;
+    const url = new URL(config.app.api_url);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    if (!url.pathname.endsWith("/ws")) {
+      url.pathname = `${url.pathname.replace(/\/$/, "")}/ws`;
+    }
+    this.socketBaseUrl = url.toString();
     this.appName = config.app.name;
     this.config = config.connector;
-    this.appConfig = config;
     this.authCredentials = authCredentials;
     this.db = db;
     this.taskManager = taskManager;
@@ -507,8 +510,7 @@ export class Connector {
         app: {
           ...data.config.app,
           name: currentConfig.app.name,
-          api_http_url: currentConfig.app.api_http_url,
-          api_websocket_url: currentConfig.app.api_websocket_url,
+          api_url: currentConfig.app.api_url,
         },
         api: {
           ...currentConfig.api,
