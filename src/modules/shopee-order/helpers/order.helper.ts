@@ -132,10 +132,15 @@ export async function extractProducts(
 
       let normalizedVariant: string | undefined;
 
-      if (productVariant?.trim().toLowerCase().startsWith("variasi:")) {
-        normalizedVariant = productVariant.replace(/^Variasi:\s*/i, "").trim();
-      } else {
-        normalizedVariant = undefined;
+      if (productVariant) {
+        const trimmed = productVariant.trim();
+        if (trimmed.toLowerCase().startsWith("variasi:")) {
+          normalizedVariant = trimmed.replace(/^variasi:\s*/i, "").trim();
+        } else if (trimmed.toLowerCase().startsWith("variation:")) {
+          normalizedVariant = trimmed.replace(/^variation:\s*/i, "").trim();
+        } else {
+          normalizedVariant = trimmed || undefined;
+        }
       }
 
       return {

@@ -213,7 +213,7 @@ export class TaskManager {
 
     const interval =
       module.loopInterval ?? this.config.app.default_loop_interval ?? 10000;
-    
+
     // Generate a unique token for this loop instance
     const loopToken = Math.random().toString(36).substring(2);
     this.loopRunning.set(instanceId, loopToken);
