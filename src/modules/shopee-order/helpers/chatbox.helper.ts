@@ -13,19 +13,45 @@ import {
 async function safeClick(page: Page, locator: Locator) {
   try {
     await locator.click();
-  } catch (_error) {
-    // Sembunyikan captcha modal dan force click jika terintersepsi
-    await page
+  } catch (error) {
+    // 1. Cek apakah elemen target memang ada di DOM
+    const count = await locator.count().catch(() => 0);
+    if (count === 0) {
+      throw error;
+    }
+
+    // 2. Cek apakah ada captcha modal aktif di DOM
+    const hasCaptcha = await page
       .evaluate(() => {
         const doc = (globalThis as any).document;
         const modal = doc ? doc.getElementById("sfu-captcha-modal") : null;
-        if (modal) {
-          modal.style.pointerEvents = "none";
-          modal.style.display = "none";
-        }
+        if (!modal) return false;
+        return (
+          modal.classList.contains("open") ||
+          modal.style.display !== "none" ||
+          modal.offsetHeight > 0
+        );
       })
-      .catch(() => {});
-    await locator.click({ force: true });
+      .catch(() => false);
+
+    if (hasCaptcha) {
+      // Sembunyikan captcha modal
+      await page
+        .evaluate(() => {
+          const doc = (globalThis as any).document;
+          const modal = doc ? doc.getElementById("sfu-captcha-modal") : null;
+          if (modal) {
+            modal.style.pointerEvents = "none";
+            modal.style.display = "none";
+          }
+        })
+        .catch(() => {});
+      // Lakukan force click
+      await locator.click({ force: true });
+    } else {
+      // Jika bukan terblokir captcha, lemparkan error asli
+      throw error;
+    }
   }
 }
 
