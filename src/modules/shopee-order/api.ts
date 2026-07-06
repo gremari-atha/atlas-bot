@@ -83,17 +83,15 @@ export async function generateAccountTransaction(
       return au as unknown as FailedAccountUser;
     }
 
-    const profile = au.profile ? (au.profile as Record<string, unknown>) : null;
+    const profile = au.profile as Record<string, unknown>;
     return {
       ...au,
-      profile: profile
-        ? {
-            ...profile,
-            metadata: profile.metadata
-              ? convertStringToMetadataObject(profile.metadata as string)
-              : undefined,
-          }
-        : undefined,
+      profile: {
+        ...profile,
+        metadata: profile.metadata
+          ? convertStringToMetadataObject(profile.metadata as string)
+          : undefined,
+      },
     } as AccountUser;
   });
 
@@ -128,7 +126,7 @@ function formatDateIdStandard(date: Date | string): string {
  * Copy account template - format account data using template
  */
 export function copyAccountTemplate(
-  profile: AccountProfile | undefined | null,
+  profile: AccountProfile,
   account: Account,
 ): string {
   const template = account.product_variant.copy_template;
@@ -145,7 +143,7 @@ export function copyAccountTemplate(
 
     if (mainKey === "metadata" && keyParts.length === 2) {
       const metaKey = keyParts[1];
-      const metadataItem = profile?.metadata?.find(
+      const metadataItem = profile.metadata?.find(
         (item) => item.key === metaKey,
       );
       return metadataItem?.value ?? "";
@@ -162,7 +160,7 @@ export function copyAccountTemplate(
       case "product":
         return `${account.product_variant.product?.name || ""} ${account.product_variant.name}`.trim();
       case "profile":
-        return profile?.name || "";
+        return profile.name;
       default:
         return match;
     }
