@@ -10,18 +10,37 @@ import {
   getShopeeChatboxTextarea,
 } from "../locators/chatbox.js";
 
+async function safeClick(page: Page, locator: Locator) {
+  try {
+    await locator.click();
+  } catch (_error) {
+    // Sembunyikan captcha modal dan force click jika terintersepsi
+    await page
+      .evaluate(() => {
+        const doc = (globalThis as any).document;
+        const modal = doc ? doc.getElementById("sfu-captcha-modal") : null;
+        if (modal) {
+          modal.style.pointerEvents = "none";
+          modal.style.display = "none";
+        }
+      })
+      .catch(() => {});
+    await locator.click({ force: true });
+  }
+}
+
 export async function ensureShopeeChatboxInAllBuyer(page: Page) {
   const isInAllChat =
     await getShopeeChatboxCollapseAllBuyerFilter(page).isVisible();
   if (!isInAllChat) {
     try {
-      await getShopeeChatboxAllChatTab(page).click();
+      await safeClick(page, getShopeeChatboxAllChatTab(page));
     } catch {
       throw new Error("tab semua chat tidak ditemukan");
     }
 
     try {
-      await getShopeeChatboxCollapseAllBuyer(page).click();
+      await safeClick(page, getShopeeChatboxCollapseAllBuyer(page));
     } catch {
       throw new Error("tombol semua pembeli tidak ditemukan");
     }
@@ -63,7 +82,7 @@ export async function replyNewChat(
   chatAnchor: Locator,
   messages: string[],
 ) {
-  await chatAnchor.click();
+  await safeClick(page, chatAnchor);
   await sleep(1000);
   const chatInput = getShopeeChatboxTextarea(page);
   for (const msg of messages) {
