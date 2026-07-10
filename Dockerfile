@@ -41,6 +41,9 @@ RUN apt-get update && apt-get install -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Pre-create X11 socket directory with correct permissions so Xvfb can run as non-root
+RUN mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+
 # Install PM2 globally
 RUN npm install -g pm2
 
@@ -52,6 +55,7 @@ RUN npx playwright install --with-deps chrome
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
+COPY start.sh ./start.sh
 
 # Create necessary runtime directories and set ownership to 'node' non-root user
 RUN mkdir -p /app/storage /app/logs /app/session_data && \
@@ -60,5 +64,5 @@ RUN mkdir -p /app/storage /app/logs /app/session_data && \
 # Switch to non-root user
 USER node
 
-# Run atlas-bot inside virtual framebuffer display buffer (Xvfb) using PM2 runtime
-CMD ["xvfb-run", "--server-args=-screen 0 1366x768x24 -ac", "pm2-runtime", "start", "dist/bundle/index.js", "--name", "atlas-bot"]
+# Run startup script
+CMD ["./start.sh"]
