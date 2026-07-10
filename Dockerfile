@@ -1,80 +1,64 @@
-# Stage 1: Build dependencies and compile bot
-FROM node:20-bookworm-slim AS builder
-
-# Install build dependencies for better-sqlite3 (native C++ addon)
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    python3 \
-    make \
-    g++ \
-    --no-install-recommends && \
-    rm -rf /var/lib/apt/lists/*
+# ============================================================
+# Stage 1: Build stage
+# ============================================================
+FROM node:24-bookworm AS builder
 
 WORKDIR /app
 
-# Copy package files
+# Copy package descriptors
 COPY package*.json ./
 
-# Install dependencies including devDependencies for compilation
+# Install full dependencies (including devDependencies)
 RUN npm ci
 
-# Copy source code and config
-COPY tsconfig.json ./
-COPY biome.json ./
-COPY src/ ./src/
-COPY scripts/ ./scripts/
-
-# Build the TypeScript application
+# Copy source code and build
+COPY . .
 RUN npm run build
 
+# Remove development dependencies to keep production modules clean
+RUN npm prune --omit=dev
 
-# Stage 2: Final runtime image
-FROM node:20-bookworm-slim
 
-# Set environment variables
-ENV NODE_ENV=production
-ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-
-# Install system dependencies for running Chrome and native Node modules
-RUN apt-get update && apt-get install -y \
-    wget \
-    gnupg \
-    ca-certificates \
-    apt-transport-https \
-    curl \
-    unzip \
-    build-essential \
-    python3 \
-    make \
-    g++ \
-    --no-install-recommends
-
-# Install Google Chrome Stable
-RUN wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | apt-key add - && \
-    echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" >> /etc/apt/sources.list.d/google.list && \
-    apt-get update && apt-get install -y \
-    google-chrome-stable \
-    --no-install-recommends && \
-    rm -rf /var/lib/apt/lists/*
-
-# Install PM2 globally to manage the process and auto-restart inside container
-RUN npm install -g pm2
+# ============================================================
+# Stage 2: Runtime stage
+# ============================================================
+FROM node:24-bookworm-slim
 
 WORKDIR /app
 
-# Copy built app and dependencies from builder stage
-COPY package*.json ./
-RUN npm ci --only=production
+# Set production environment
+ENV NODE_ENV=production
 
+# Install system dependencies:
+# - xvfb: virtual framebuffer for headed Chrome
+# - dbus-x11: dbus support for Chrome stability
+# - fonts-noto-color-emoji & fonts-freefont-ttf: fonts for correct web page rendering
+RUN apt-get update && apt-get install -y \
+    xvfb \
+    dbus-x11 \
+    fonts-noto-color-emoji \
+    fonts-freefont-ttf \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install PM2 globally
+RUN npm install -g pm2
+
+# Install Google Chrome and its OS dependencies using Playwright CLI
+# Note: Playwright requires root privileges to install apt-get packages.
+RUN npx playwright install --with-deps chrome
+
+# Copy build artifacts and production modules from builder stage
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-COPY config.example.toml ./config.example.toml
 
-# Create directories for data and logs, owned by the node user
-RUN mkdir -p storage session_data logs && \
+# Create necessary runtime directories and set ownership to 'node' non-root user
+RUN mkdir -p /app/storage /app/logs /app/session_data && \
     chown -R node:node /app
 
 # Switch to non-root user
 USER node
 
-# Start the application using pm2-runtime (specifically designed for Docker containers)
-CMD ["pm2-runtime", "start", "dist/bundle/index.js", "--name", "atlas-bot"]
+# Run atlas-bot inside virtual framebuffer display buffer (Xvfb) using PM2 runtime
+CMD ["xvfb-run", "--server-args=-screen 0 1366x768x24 -ac", "pm2-runtime", "start", "dist/bundle/index.js", "--name", "atlas-bot"]

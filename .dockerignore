@@ -1,0 +1,12 @@
+node_modules/
+dist/
+storage/
+logs/
+session_data/
+config.toml
+.git/
+.env
+.idea/
+.vscode/
+*.log
+*.sqlite
