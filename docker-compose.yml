@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   atlas-bot:
     build:
@@ -15,4 +13,3 @@ services:
       - ./config.toml:/app/config.toml
       - ./storage:/app/storage
       - ./session_data:/app/session_data
-      - ./logs:/app/logs
