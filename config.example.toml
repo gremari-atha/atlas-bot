@@ -61,3 +61,5 @@ name = "netflix"
 new_password_algorithm = "wordNumber"
 new_password_length = 6
 # password_list = ["password_1", "password_2"]
+mfa_context = "NETFLIX_MFA"
+req_reset_password_context = "NETFLIX_REQ_RESET_PASSWORD"

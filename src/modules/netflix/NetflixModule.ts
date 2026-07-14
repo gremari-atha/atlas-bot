@@ -18,6 +18,7 @@ import { getPwdCurrentPasswordInput } from "./locators/changePassword.js";
 import type { NetflixConfig } from "./types/config.type.js";
 import type { ResetPasswordPayload } from "./types/payload.type.js";
 import { sanitizeEmail } from "./utils.js";
+import { getEmailSubjectsByContext } from "./api.js";
 
 export class NetflixModule extends BaseModule {
   private moduleConfig: NetflixConfig;
@@ -80,9 +81,33 @@ export class NetflixModule extends BaseModule {
       this.moduleConfig.password_list,
     );
 
-    // 0. Setup
     const contextName = `${sanitizeEmail(email)}`;
     this.logger.info(`Memulai reset password ${email}`);
+
+    // Fetch contexts from module config
+    const mfaCtx = this.moduleConfig.mfa_context || "NETFLIX_MFA";
+    const resetCtx = this.moduleConfig.req_reset_password_context || "NETFLIX_REQ_RESET_PASSWORD";
+
+    // Fetch email subjects for the contexts
+    let mfaSubjects: string[] = [];
+    let resetSubjects: string[] = [];
+    try {
+      const subjects = await getEmailSubjectsByContext(
+        this.apiBaseUrl,
+        this.authCredentials,
+        [mfaCtx, resetCtx],
+      );
+      mfaSubjects = subjects
+        .filter((s) => s.context === mfaCtx)
+        .map((s) => s.subject);
+      resetSubjects = subjects
+        .filter((s) => s.context === resetCtx)
+        .map((s) => s.subject);
+      this.logger.info(`Loaded subjects - MFA: ${JSON.stringify(mfaSubjects)}, Reset: ${JSON.stringify(resetSubjects)}`);
+    } catch (err) {
+      this.logger.error(`Gagal memuat email subjects dari API: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
 
     // Create context and page
     const context = await this.getOrCreateContext(contextName);
@@ -115,10 +140,10 @@ export class NetflixModule extends BaseModule {
             (level, message, context) => {
               this.logger.log(level, message, context);
             },
-            (eventName) => this.subscribeSocketEvent(eventName),
-            (eventName) => this.unsubscribeSocketEvent(eventName),
+            (eventName) => this.subscribeSocketEvent(sanitizeEmail(email)),
+            (eventName) => this.unsubscribeSocketEvent(sanitizeEmail(email)),
             (eventName) => {
-              return this.waitForSocketEvent(eventName, 300_000, task.id);
+              return this.waitForEmailEvent(sanitizeEmail(email), resetSubjects, 300_000, task.id);
             },
           );
           return await sendNewPasswordToServer(
@@ -156,9 +181,9 @@ export class NetflixModule extends BaseModule {
           (level, message, context) => {
             this.logger.log(level, message, context);
           },
-          (eventName) => this.subscribeSocketEvent(eventName),
-          (eventName) => this.unsubscribeSocketEvent(eventName),
-          (eventName) => this.waitForSocketEvent(eventName, 300_000, task.id),
+          (eventName) => this.subscribeSocketEvent(sanitizeEmail(email)),
+          (eventName) => this.unsubscribeSocketEvent(sanitizeEmail(email)),
+          (eventName) => this.waitForEmailEvent(sanitizeEmail(email), mfaSubjects, 300_000, task.id),
         );
 
         this.logger.info("MFA berhasil, mengulangi ubah password");
@@ -209,5 +234,41 @@ export class NetflixModule extends BaseModule {
         this.invalidateContext(contextName);
       }
     }
+  }
+
+  private async waitForEmailEvent(
+    channelName: string,
+    subjects: string[],
+    timeout: number,
+    taskId?: string,
+  ): Promise<any> {
+    const startTime = Date.now();
+    while (Date.now() - startTime < timeout) {
+      const timeLeft = timeout - (Date.now() - startTime);
+      if (timeLeft <= 0) break;
+
+      const event = await this.waitForSocketEvent<any>(channelName, timeLeft, taskId);
+      let eventObj: any;
+      if (typeof event === "string") {
+        try {
+          eventObj = JSON.parse(event);
+        } catch {
+          eventObj = event;
+        }
+      } else {
+        eventObj = event;
+      }
+
+      if (eventObj && eventObj.subject) {
+        const matches = subjects.some(
+          (sub) => eventObj.subject.toLowerCase() === sub.toLowerCase()
+        );
+        if (matches) {
+          return eventObj;
+        }
+      }
+      this.logger.info(`Received email but subject did not match. Retrying... Subject: "${eventObj?.subject}"`);
+    }
+    throw new Error(`Timeout waiting for email with matching subject.`);
   }
 }
