@@ -196,6 +196,20 @@ export const moduleSchemas: ModuleSchema[] = [
         type: "array",
         defaultValue: [],
       },
+      {
+        key: "mfa_context",
+        label: "MFA OTP Context",
+        type: "text",
+        required: true,
+        defaultValue: "NETFLIX_MFA",
+      },
+      {
+        key: "req_reset_password_context",
+        label: "Reset Password Context",
+        type: "text",
+        required: true,
+        defaultValue: "NETFLIX_REQ_RESET_PASSWORD",
+      },
     ],
   },
   {
