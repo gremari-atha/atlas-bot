@@ -1,5 +1,8 @@
 import type { Page } from "playwright";
-import type { SocketEmailEventData } from "../../../types/connector.type.js";
+import type {
+  EmailContextEvent,
+  EmailContextSubscription,
+} from "../../../types/connector.type.js";
 import type { LogContext, LogLevel } from "../../../types/logger.type.js";
 import { sleep } from "../../../utils/time.js";
 import { LOGIN_PATH, LOGIN_URL, MFA_URL } from "../constants.js";
@@ -24,7 +27,6 @@ import {
   getLoginSigninBtn,
   getLoginUsePasswordInstead,
 } from "../locators/login.js";
-import { sanitizeEmail } from "../utils.js";
 
 type LoginState = "login" | "logout";
 type LoginStateCustomCheckFn = (
@@ -67,11 +69,12 @@ export async function getLoginState(
 export async function handleLoginPwdNetflix(
   page: Page,
   payload: { email: string; password: string },
+  signal?: AbortSignal,
 ) {
   const handlePasswordLogin = async () => {
     const passwordInput = getLoginPasswordInput(page);
     await passwordInput.click();
-    await sleep(300 + Math.random() * 200);
+    await sleep(300 + Math.random() * 200, signal);
     await passwordInput.pressSequentially(payload.password, {
       delay: 50 + Math.random() * 50,
     });
@@ -94,7 +97,7 @@ export async function handleLoginPwdNetflix(
       getProfileManageBtn(page)
         .waitFor({ state: "visible", timeout: 21_000 })
         .then(() => "success" as const),
-      sleep(20_000).then(() => "timeout" as const),
+      sleep(20_000, signal).then(() => "timeout" as const),
     ]);
 
     if (loginStatus !== "success") {
@@ -114,7 +117,7 @@ export async function handleLoginPwdNetflix(
 
   const emailInput = getLoginEmailInput(page);
   await emailInput.click();
-  await sleep(300 + Math.random() * 200);
+  await sleep(300 + Math.random() * 200, signal);
   await emailInput.pressSequentially(payload.email, {
     delay: 50 + Math.random() * 50,
   });
@@ -142,7 +145,7 @@ export async function handleLoginPwdNetflix(
       alert
         .waitFor({ state: "visible", timeout: 21_000 })
         .then(() => "failed" as const),
-      sleep(20_000).then(() => "timeout" as const),
+      sleep(20_000, signal).then(() => "timeout" as const),
     ]);
 
     if (sendEmailStatus !== "success") {
@@ -159,22 +162,26 @@ export async function handleLoginPwdNetflix(
 
     await getLoginGetHelpToggle(page).click();
     await getLoginUsePasswordInstead(page).click();
-    await sleep(2_000);
+    await sleep(2_000, signal);
     await handlePasswordLogin();
   }
 }
 
 export async function handleNetflixMFA(
   page: Page,
-  payload: { email: string },
+  _payload: { email: string },
   log: (level: LogLevel, message: string, context?: LogContext) => void,
-  subscribeSocketEvent: (eventName: string) => Promise<void>,
-  unsubscribeSocketEvent: (eventName: string) => Promise<void>,
-  waitEventResponse: <T>(eventName: string) => Promise<T>,
+  subscribeEmailContext: () => Promise<EmailContextSubscription>,
+  unsubscribeEmailContext: (subscriptionId: string) => Promise<void>,
+  waitEventResponse: (
+    eventName: string,
+    onReconnect: () => Promise<void>,
+  ) => Promise<EmailContextEvent>,
+  signal?: AbortSignal,
 ) {
-  const eventName = `${sanitizeEmail(payload.email)}:NETFLIX_MFA`;
+  let subscription: EmailContextSubscription | undefined;
   try {
-    await subscribeSocketEvent(eventName);
+    subscription = await subscribeEmailContext();
 
     await page.goto(MFA_URL, { waitUntil: "domcontentloaded" });
 
@@ -183,27 +190,16 @@ export async function handleNetflixMFA(
     const otpInput = getNetflixMFAOtpInput(page);
     await otpInput.waitFor({ state: "visible", timeout: 15_000 });
 
-    const eventResponse = await waitEventResponse(eventName);
-    let payload: SocketEmailEventData | null;
-    if (typeof eventResponse === "string") {
-      try {
-        payload = JSON.parse(eventResponse);
-      } catch {
-        payload = null;
-      }
-    } else {
-      payload = eventResponse as unknown as SocketEmailEventData;
-    }
-
-    if (!payload) {
-      log("error", "Format email MFA tidak valid");
-      throw new Error("Parse email MFA json failed");
-    }
-
-    const otpCode = payload.data;
+    const eventResponse = await waitEventResponse(
+      subscription.eventName,
+      async () => {
+        subscription = await subscribeEmailContext();
+      },
+    );
+    const otpCode = eventResponse.data;
 
     await otpInput.click();
-    await sleep(300 + Math.random() * 200);
+    await sleep(300 + Math.random() * 200, signal);
     await otpInput.pressSequentially(otpCode, {
       delay: 50 + Math.random() * 50,
     });
@@ -217,7 +213,7 @@ export async function handleNetflixMFA(
       mfaAlert
         .waitFor({ state: "visible", timeout: 31_000 })
         .then(() => "failed" as const),
-      sleep(30_000).then(() => "timeout" as const),
+      sleep(30_000, signal).then(() => "timeout" as const),
     ]);
 
     if (mfaStatus !== "success") {
@@ -236,6 +232,8 @@ export async function handleNetflixMFA(
     log("error", `error mfa: ${(error as Error).message}`);
     throw error;
   } finally {
-    await unsubscribeSocketEvent(eventName);
+    if (subscription) {
+      await unsubscribeEmailContext(subscription.subscriptionId);
+    }
   }
 }

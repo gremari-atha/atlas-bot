@@ -96,8 +96,10 @@ class Application {
                 "Local config.toml change detected. Reloading...",
               );
               const newConfig = configLoader.load();
-              await this.taskManager.updateConfig(newConfig);
-              this.connector.sendConfigSync(newConfig);
+              const result = await this.taskManager.updateConfig(newConfig);
+              if (result === "applied") {
+                this.connector.sendConfigSync(newConfig);
+              }
             } catch (err) {
               this.logger.error(
                 `Failed to reload config from file watch: ${err instanceof Error ? err.message : String(err)}`,
@@ -107,7 +109,10 @@ class Application {
         }
       });
 
-      // 8. Connect to external server (if enabled)
+      // 8. Load and register modules before accepting remote dispatches
+      await this.loadModules();
+
+      // 9. Authenticate after modules exist, but before recovered tasks run.
       if (this.config.connector.enabled) {
         try {
           await this.connector.connect();
@@ -119,10 +124,8 @@ class Application {
         }
       }
 
-      // 9. Load and register modules
-      await this.loadModules();
-
-      // 10. Start components
+      // 10. Start task processing. Dispatches received during authentication
+      // remain PENDING until this point.
       await this.taskManager.start();
 
       this.logger.info(`${this.config.app.name} started successfully!`);

@@ -27,6 +27,7 @@ export async function sendNewPasswordToServer(
     context?: LogContext,
     logToDbOptions?: LogToDbOptions,
   ) => void,
+  signal?: AbortSignal,
 ) {
   try {
     if (!payload.accountId) {
@@ -37,6 +38,7 @@ export async function sendNewPasswordToServer(
       serverInfo.authCredentials,
       payload.accountId,
       payload.newPassword,
+      signal,
     );
   } catch (error) {
     log(
@@ -48,8 +50,9 @@ export async function sendNewPasswordToServer(
       {
         level: "NEED_ACTION",
         context: "ResetNetflixPassword",
-        customMessage: `⚠️ Berhasil reset password netflix\ntapi gagal update data di app [${error instanceof Error ? error.message : String(error)}]\n\nSilahkan clear dan ubah password manual pada email tersebut.\nEmail: ${payload.email}\nPassword baru: ${payload.newPassword}`,
+        customMessage: `Berhasil reset password netflix tetapi gagal update data di app [${error instanceof Error ? error.message : String(error)}]. Silahkan clear dan ubah password manual pada email ${payload.email}.`,
       },
     );
+    throw error;
   }
 }

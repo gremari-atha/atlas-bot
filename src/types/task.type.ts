@@ -14,6 +14,7 @@ export type TaskSource = "EXTERNAL" | "INTERNAL";
 
 export interface Task {
   id: string;
+  executionId?: string;
   moduleInstanceId: string;
   type: string; // Nama fungsi yang akan dipanggil di module
   source: TaskSource;
@@ -26,10 +27,13 @@ export interface Task {
   error?: string;
   maxRetries: number;
   retryCount: number;
+  /** Runtime-only cancellation signal. This value is never persisted. */
+  signal: AbortSignal;
 }
 
 export interface TaskInput {
   id?: string; // Optional: external task id dari server
+  executionId?: string;
   moduleInstanceId: string;
   type: string;
   source?: TaskSource; // Default: 'INTERNAL'

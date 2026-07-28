@@ -43,6 +43,8 @@ import {
   claimQueuedOrdersForEnqueue,
   getOrder,
   isFollowUpEnqueued,
+  recoverOrphanedOrders,
+  releaseOrderForRetry,
   saveOrUpdateLastChat,
   updateOrderStatus,
 } from "./helpers/db.helper.js";
@@ -99,8 +101,28 @@ export class ShopeeOrderModule extends BaseModule {
         orderId TEXT NOT NULL,
         status TEXT NOT NULL,
         createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+        taskId TEXT,
+        updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (orderId, module_instance_id)
       );
+    `);
+
+    const orderColumns = new Set(
+      this.db
+        .all<{ name: string }>("PRAGMA table_info(orders)")
+        .map(({ name }) => name),
+    );
+    if (!orderColumns.has("taskId")) {
+      this.db.exec("ALTER TABLE orders ADD COLUMN taskId TEXT");
+    }
+    if (!orderColumns.has("updatedAt")) {
+      this.db.exec("ALTER TABLE orders ADD COLUMN updatedAt DATETIME");
+    }
+    this.db.exec(`
+      UPDATE orders
+      SET updatedAt = COALESCE(updatedAt, createdAt, CURRENT_TIMESTAMP)
+      WHERE updatedAt IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_orders_task_id ON orders(taskId);
     `);
 
     this.db.exec(`
@@ -116,6 +138,21 @@ export class ShopeeOrderModule extends BaseModule {
 
   async init(): Promise<void> {
     this.setRunning(true);
+    const recovered = recoverOrphanedOrders(
+      this.db,
+      this.instanceId,
+      (taskId, order) => {
+        this.taskManager.enqueueTask({
+          id: taskId,
+          moduleInstanceId: this.instanceId,
+          type: "processOrder",
+          payload: { orderId: order.orderId, status: order.status },
+        });
+      },
+    );
+    if (recovered) {
+      this.logger.info(`Recovered ${recovered} orphaned Shopee orders`);
+    }
     this.logger.info("ShopeeOrderModule initialized");
   }
 
@@ -234,12 +271,19 @@ export class ShopeeOrderModule extends BaseModule {
       const processableOrders = claimQueuedOrdersForEnqueue(
         this.db,
         this.instanceId,
+        (taskId, order) => {
+          this.taskManager.enqueueTask({
+            id: taskId,
+            moduleInstanceId: this.instanceId,
+            type: "processOrder",
+            payload: { orderId: order.orderId, status: order.status },
+          });
+        },
       );
-      for (const order of processableOrders) {
-        this.enqueueTask("processOrder", {
-          orderId: order.orderId,
-          status: order.status,
-        });
+      if (processableOrders.length) {
+        this.logger.info(
+          `Enqueued ${processableOrders.length} Shopee orders for processing`,
+        );
       }
 
       // Start auto reply chat loop in background if enabled and not already active
@@ -258,7 +302,7 @@ export class ShopeeOrderModule extends BaseModule {
   // ==========================================================================
 
   async processOrder(task: Task): Promise<void> {
-    const { orderId, status: initialStatus } = task.payload as {
+    const { orderId } = task.payload as {
       orderId: string;
       status: OrderStatus;
     };
@@ -278,7 +322,7 @@ export class ShopeeOrderModule extends BaseModule {
       return;
     }
 
-    if (!claimOrderForProcessing(this.db, this.instanceId, orderId)) {
+    if (!claimOrderForProcessing(this.db, this.instanceId, orderId, task.id)) {
       const latestStatus =
         getOrder(this.db, this.instanceId, orderId)?.status ||
         currentOrder.status;
@@ -290,164 +334,191 @@ export class ShopeeOrderModule extends BaseModule {
 
     this.logger.info(`Processing order ${orderId}`);
 
-    let orderStatus = initialStatus;
-    const context = await this.getOrCreateContext("shopee");
-    const page = await context.newPage();
-    page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
-
+    let orderStatus = currentOrder.status;
     const orderUrl = ORDER_DETAIL_URL(orderId);
-    await page.goto(orderUrl, { waitUntil: "domcontentloaded" });
+    let page: Page | null = null;
+    let abortHandler: (() => void) | null = null;
 
-    for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPT; attempt++) {
-      try {
-        // Check order status
-        const orderState = await checkOrderState(page);
-
-        if (orderState === "processed") {
-          const stateText =
-            (await getOrderStatus(page).textContent())?.trim() || "";
-          if (!stateText) {
-            throw new ElementNotFoundError("status pesanan tidak ditemukan");
-          }
-          if (
-            STATUS_PATTERNS.ALREADY_PROCESSED.test(stateText) &&
-            orderStatus !== "processing"
-          ) {
-            throw new AlreadyProcessedError("Pesanan telah diproses manual");
-          }
-          if (STATUS_PATTERNS.CANCELLED.test(stateText)) {
-            throw new AlreadyProcessedError("Pesanan dibatalkan pembeli");
-          }
+    try {
+      task.signal.throwIfAborted();
+      const context = await this.getOrCreateContext("shopee");
+      task.signal.throwIfAborted();
+      page = await context.newPage();
+      page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
+      abortHandler = () => {
+        if (page && !page.isClosed()) {
+          void page.close().catch(() => {});
         }
+      };
+      task.signal.addEventListener("abort", abortHandler, { once: true });
+      task.signal.throwIfAborted();
 
-        // Get order data
-        const { username, message: usernameErrorMsg } = await extractUsername(
-          page,
-          orderId,
-        );
-        if (usernameErrorMsg) {
-          this.logger.warn(usernameErrorMsg);
-        }
-        const products = await extractProducts(page);
-        const totalPrice = await extractTotalPrice(page);
+      await page.goto(orderUrl, { waitUntil: "domcontentloaded" });
 
-        // Process shipping if not already processing
-        let jasaKirim = "";
-        if (orderStatus !== "processing") {
-          jasaKirim = await processShipping(page);
-          updateOrderStatus(this.db, this.instanceId, orderId, "processing");
-          orderStatus = "processing";
-        }
+      for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPT; attempt++) {
+        try {
+          task.signal.throwIfAborted();
+          const orderState = await checkOrderState(page);
 
-        // Reload and open chat
-        await page.reload({ waitUntil: "domcontentloaded" });
-        const chatInput = await ensureChatOpen(page);
-
-        // Request accounts from server
-        const platformProducts = await checkProductNames(
-          this.apiBaseUrl,
-          this.authCredentials,
-          products.map((p) => ({ name: p.name, variant: p.variant })),
-        );
-        const productList: ProductList[] = [];
-
-        for (const [index, pp] of platformProducts.entries()) {
-          const sourceProduct = products[index];
-
-          if (!pp.isFound) {
-            this.logger.warn(
-              `${orderId}: ${pp.name}${pp.variant ? ` (${pp.variant})` : ""} tidak terdaftar di produk platform aplikasi`,
-            );
-          } else if (!pp.product_variant_id) {
-            this.logger.warn(
-              `${orderId}: ${pp.name}${pp.variant ? ` (${pp.variant})` : ""} tidak memiliki product variant id`,
-            );
-          } else {
-            for (let i = 0; i < sourceProduct.qty; i++) {
-              productList.push({
-                id: pp.product_variant_id,
-                name: pp.name,
-                price: sourceProduct.price,
-                variant: pp.variant,
-              });
+          if (orderState === "processed") {
+            const stateText =
+              (await getOrderStatus(page).textContent())?.trim() || "";
+            if (!stateText) {
+              throw new ElementNotFoundError("status pesanan tidak ditemukan");
+            }
+            if (
+              STATUS_PATTERNS.ALREADY_PROCESSED.test(stateText) &&
+              orderStatus !== "processing"
+            ) {
+              throw new AlreadyProcessedError("Pesanan telah diproses manual");
+            }
+            if (STATUS_PATTERNS.CANCELLED.test(stateText)) {
+              throw new AlreadyProcessedError("Pesanan dibatalkan pembeli");
             }
           }
-        }
 
-        if (!productList.length) {
-          throw new NoProductBindError(
-            "Tidak ada nama produk yang terdaftar di produk platform aplikasi",
+          const { username, message: usernameErrorMsg } = await extractUsername(
+            page,
+            orderId,
           );
-        }
+          if (usernameErrorMsg) {
+            this.logger.warn(usernameErrorMsg);
+          }
+          const products = await extractProducts(page);
+          const totalPrice = await extractTotalPrice(page);
 
-        const itemPayload = generateItemPayload(productList, totalPrice);
-        const transactionPayload: TransactionAccountPayload = {
-          customer: username,
-          platform: "Shopee",
-          total_price: totalPrice,
-          items: itemPayload,
-        };
-
-        const generatedAccounts = await generateAccountTransaction(
-          this.apiBaseUrl,
-          this.authCredentials,
-          orderId,
-          transactionPayload,
-        );
-
-        // Build messages to send
-        let messagesToSend: string[] = [];
-
-        for (const acc of generatedAccounts) {
-          if ((acc as FailedAccountUser).availability_status) {
-            const status =
-              (acc as FailedAccountUser).availability_status === "COOLDOWN"
-                ? "COOLDOWN"
-                : "AKUN TIDAK TERSEDIA";
-            this.logger.warn(
-              `${orderId}: gagal generate akun untuk item ${(acc as FailedAccountUser).product_name}. status: ${status}`,
+          let jasaKirim = "";
+          if (orderStatus !== "processing") {
+            jasaKirim = await processShipping(page, task.signal);
+            updateOrderStatus(
+              this.db,
+              this.instanceId,
+              orderId,
+              "processing",
+              task.id,
             );
-          } else {
-            const template = copyAccountTemplate(
-              (acc as AccountUser).profile,
-              (acc as AccountUser).account,
-            );
-            if (template) {
-              messagesToSend.push(template);
+            orderStatus = "processing";
+          }
+
+          await page.reload({ waitUntil: "domcontentloaded" });
+          const chatInput = await ensureChatOpen(page);
+
+          const platformProducts = await checkProductNames(
+            this.apiBaseUrl,
+            this.authCredentials,
+            products.map((p) => ({ name: p.name, variant: p.variant })),
+            task.signal,
+          );
+          const productList: ProductList[] = [];
+
+          for (const [index, pp] of platformProducts.entries()) {
+            const sourceProduct = products[index];
+
+            if (!pp.isFound) {
+              this.logger.warn(
+                `${orderId}: ${pp.name}${pp.variant ? ` (${pp.variant})` : ""} tidak terdaftar di produk platform aplikasi`,
+              );
+            } else if (!pp.product_variant_id) {
+              this.logger.warn(
+                `${orderId}: ${pp.name}${pp.variant ? ` (${pp.variant})` : ""} tidak memiliki product variant id`,
+              );
+            } else {
+              for (let i = 0; i < sourceProduct.qty; i++) {
+                productList.push({
+                  id: pp.product_variant_id,
+                  name: pp.name,
+                  price: sourceProduct.price,
+                  variant: pp.variant,
+                });
+              }
             }
           }
-        }
 
-        if (!messagesToSend.length) {
-          throw new NoAccountError("Tidak ada akun yang bisa dikirimkan");
-        }
+          if (!productList.length) {
+            throw new NoProductBindError(
+              "Tidak ada nama produk yang terdaftar di produk platform aplikasi",
+            );
+          }
 
-        // Add before/after messages
-        if (this.moduleConfig.message_before?.length) {
-          messagesToSend = [
-            ...this.moduleConfig.message_before,
-            ...messagesToSend,
-          ];
-        }
-        if (this.moduleConfig.message_after?.length) {
-          messagesToSend = [
-            ...messagesToSend,
-            ...this.moduleConfig.message_after,
-          ];
-        }
+          const itemPayload = generateItemPayload(productList, totalPrice);
+          const transactionPayload: TransactionAccountPayload = {
+            customer: username,
+            platform: "Shopee",
+            total_price: totalPrice,
+            items: itemPayload,
+          };
 
-        // Send messages
-        for (const msg of messagesToSend) {
-          await chatInput.fill(msg);
-          await page.keyboard.press("Enter");
-          await this.sleep(500);
-        }
+          const generatedAccounts = await generateAccountTransaction(
+            this.apiBaseUrl,
+            this.authCredentials,
+            orderId,
+            transactionPayload,
+            task.signal,
+          );
 
-        updateOrderStatus(this.db, this.instanceId, orderId, "success");
-        this.logger.info(`Order ${orderId} berhasil diproses`);
+          let messagesToSend: string[] = [];
 
-        if (this.moduleConfig.follow_up) {
-          if (!isFollowUpEnqueued(this.db, this.instanceId, orderId)) {
+          for (const acc of generatedAccounts) {
+            if ((acc as FailedAccountUser).availability_status) {
+              const status =
+                (acc as FailedAccountUser).availability_status === "COOLDOWN"
+                  ? "COOLDOWN"
+                  : "AKUN TIDAK TERSEDIA";
+              this.logger.warn(
+                `${orderId}: gagal generate akun untuk item ${(acc as FailedAccountUser).product_name}. status: ${status}`,
+              );
+            } else {
+              const template = copyAccountTemplate(
+                (acc as AccountUser).profile,
+                (acc as AccountUser).account,
+              );
+              if (template) {
+                messagesToSend.push(template);
+              }
+            }
+          }
+
+          if (!messagesToSend.length) {
+            throw new NoAccountError("Tidak ada akun yang bisa dikirimkan");
+          }
+
+          if (this.moduleConfig.message_before?.length) {
+            messagesToSend = [
+              ...this.moduleConfig.message_before,
+              ...messagesToSend,
+            ];
+          }
+          if (this.moduleConfig.message_after?.length) {
+            messagesToSend = [
+              ...messagesToSend,
+              ...this.moduleConfig.message_after,
+            ];
+          }
+
+          for (const msg of messagesToSend) {
+            task.signal.throwIfAborted();
+            await chatInput.fill(msg);
+            await page.keyboard.press("Enter");
+            await this.sleep(500, task.signal);
+          }
+
+          if (
+            !updateOrderStatus(
+              this.db,
+              this.instanceId,
+              orderId,
+              "success",
+              task.id,
+            )
+          ) {
+            throw new Error(`Order ${orderId} could not be marked successful`);
+          }
+          this.logger.info(`Order ${orderId} berhasil diproses`);
+
+          if (
+            this.moduleConfig.follow_up &&
+            !isFollowUpEnqueued(this.db, this.instanceId, orderId)
+          ) {
             const intervalDays = this.moduleConfig.follow_up_interval_days ?? 1;
             const executeAt = new Date();
             executeAt.setDate(executeAt.getDate() + intervalDays);
@@ -462,85 +533,123 @@ export class ShopeeOrderModule extends BaseModule {
               `Follow-up task for order ${orderId} enqueued to run at ${executeAt.toISOString()}`,
             );
           }
-        }
 
-        if (jasaKirim === "jkp") {
-          this.logger.warn(
-            `${orderId}: Jasa kirim toko tidak terdeteksi, silahkan chat CS shopee untuk pengiriman`,
-            { instanceId: this.instanceId },
-            {
-              level: "NEED_ACTION",
-              context: "ShopeeProcessOrder",
-              customMessage: `⚠️ Jasa kirim toko tidak terdeteksi, silahkan chat CS shopee untuk pengiriman.\n\nProses order berhasil, perlu langkah manual untuk menyelesaikan pesananmu.\n\nOrder Id: ${orderId}\nUrl: ${orderUrl}`,
-            },
-          );
-        }
+          if (jasaKirim === "jkp") {
+            this.logger.warn(
+              `${orderId}: Jasa kirim toko tidak terdeteksi, silahkan chat CS shopee untuk pengiriman`,
+              { instanceId: this.instanceId },
+              {
+                level: "NEED_ACTION",
+                context: "ShopeeProcessOrder",
+                customMessage: `⚠️ Jasa kirim toko tidak terdeteksi, silahkan chat CS shopee untuk pengiriman.\n\nProses order berhasil, perlu langkah manual untuk menyelesaikan pesananmu.\n\nOrder Id: ${orderId}\nUrl: ${orderUrl}`,
+              },
+            );
+          }
 
-        break;
-      } catch (error) {
-        const nonRetryError =
-          error instanceof AlreadyProcessedError ||
-          error instanceof NoAccountError ||
-          error instanceof NoProductBindError ||
-          error instanceof TransactionExistNoAccountError;
+          return;
+        } catch (error) {
+          const nonRetryError =
+            error instanceof AlreadyProcessedError ||
+            error instanceof NoAccountError ||
+            error instanceof NoProductBindError ||
+            error instanceof TransactionExistNoAccountError;
 
-        if (!nonRetryError && attempt < MAX_RETRY_ATTEMPT) {
-          this.logger.warn(
-            `${orderId}: Mengulangi proses pesanan (${attempt + 1}/${MAX_RETRY_ATTEMPT}): ${(error as Error).message}`,
-          );
-          const waitTime = jitter(400 * 2 ** (attempt - 1));
-          await this.sleep(waitTime);
-          await page.reload({ waitUntil: "domcontentloaded" });
-          continue;
-        }
-
-        updateOrderStatus(this.db, this.instanceId, orderId, "failed");
-        this.logger.error(
-          `${orderId}: Gagal memproses pesanan: ${(error as Error).message}`,
-          { instanceId: this.instanceId },
-          {
-            level: "ERROR",
-            context: "ShopeeProcessOrder",
-            customMessage: `‼️ Gagal Memproses Pesanan Shopee: ${(error as Error).message}\n\nUrl Order: ${orderUrl}`,
-          },
-        );
-
-        if (this.moduleConfig.message_fallback) {
-          try {
+          if (
+            !task.signal.aborted &&
+            !nonRetryError &&
+            attempt < MAX_RETRY_ATTEMPT
+          ) {
+            this.logger.warn(
+              `${orderId}: Mengulangi proses pesanan (${attempt + 1}/${MAX_RETRY_ATTEMPT}): ${(error as Error).message}`,
+            );
+            const waitTime = jitter(400 * 2 ** (attempt - 1));
+            await this.sleep(waitTime, task.signal);
             await page.reload({ waitUntil: "domcontentloaded" });
-            const chatInput = await ensureChatOpen(page);
-            await chatInput.fill(this.moduleConfig.message_fallback);
-            await page.keyboard.press("Enter");
-            await this.sleep(500);
-          } catch {}
-        }
+            continue;
+          }
 
-        break;
+          throw error;
+        }
+      }
+    } catch (error) {
+      if (task.signal.aborted) {
+        releaseOrderForRetry(this.db, this.instanceId, orderId, task.id);
+        throw error;
+      }
+      const primaryError =
+        error instanceof Error ? error : new Error(String(error));
+      updateOrderStatus(this.db, this.instanceId, orderId, "failed", task.id);
+      this.logger.error(
+        `${orderId}: Gagal memproses pesanan: ${primaryError.message}`,
+        { instanceId: this.instanceId },
+        {
+          level: "ERROR",
+          context: "ShopeeProcessOrder",
+          customMessage: `‼️ Gagal Memproses Pesanan Shopee: ${primaryError.message}\n\nUrl Order: ${orderUrl}`,
+        },
+      );
+
+      if (
+        page &&
+        !page.isClosed() &&
+        this.moduleConfig.message_fallback &&
+        !task.signal.aborted
+      ) {
+        try {
+          await page.reload({ waitUntil: "domcontentloaded" });
+          const chatInput = await ensureChatOpen(page);
+          await chatInput.fill(this.moduleConfig.message_fallback);
+          await page.keyboard.press("Enter");
+          await this.sleep(500, task.signal);
+        } catch (fallbackError) {
+          this.logger.warn(
+            `${orderId}: Failed to send fallback message: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+          );
+        }
+      }
+
+      throw error;
+    } finally {
+      if (abortHandler) {
+        task.signal.removeEventListener("abort", abortHandler);
+      }
+      if (page && !page.isClosed()) {
+        await page.close().catch(() => {});
       }
     }
-
-    await page.close();
   }
 
   async sendFollowUp(task: Task): Promise<void> {
     const { orderId } = task.payload as { orderId: string };
     this.logger.info(`Sending follow-up messages for order ${orderId}`);
 
-    const context = await this.getOrCreateContext("shopee");
-    const page = await context.newPage();
-    page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
-
     const orderUrl = ORDER_DETAIL_URL(orderId);
-    await page.goto(orderUrl, { waitUntil: "domcontentloaded" });
+    let page: Page | null = null;
+    let abortHandler: (() => void) | null = null;
 
     try {
+      task.signal.throwIfAborted();
+      const context = await this.getOrCreateContext("shopee");
+      task.signal.throwIfAborted();
+      page = await context.newPage();
+      page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
+      abortHandler = () => {
+        if (page && !page.isClosed()) {
+          void page.close().catch(() => {});
+        }
+      };
+      task.signal.addEventListener("abort", abortHandler, { once: true });
+      task.signal.throwIfAborted();
+
+      await page.goto(orderUrl, { waitUntil: "domcontentloaded" });
       const chatInput = await ensureChatOpen(page);
       const messages = this.moduleConfig.follow_up_messages;
       if (messages?.length) {
         for (const msg of messages) {
+          task.signal.throwIfAborted();
           await chatInput.fill(msg);
           await page.keyboard.press("Enter");
-          await this.sleep(500);
+          await this.sleep(500, task.signal);
         }
         this.logger.info(
           `Follow-up messages successfully sent for order ${orderId}`,
@@ -556,7 +665,12 @@ export class ShopeeOrderModule extends BaseModule {
       );
       throw error;
     } finally {
-      await page.close();
+      if (abortHandler) {
+        task.signal.removeEventListener("abort", abortHandler);
+      }
+      if (page && !page.isClosed()) {
+        await page.close().catch(() => {});
+      }
     }
   }
 

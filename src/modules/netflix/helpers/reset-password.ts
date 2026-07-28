@@ -1,5 +1,8 @@
 import type { Page } from "playwright";
-import type { SocketEmailEventData } from "../../../types/connector.type.js";
+import type {
+  EmailContextEvent,
+  EmailContextSubscription,
+} from "../../../types/connector.type.js";
 import type { LogContext, LogLevel } from "../../../types/logger.type.js";
 import { sleep } from "../../../utils/time.js";
 import {
@@ -26,7 +29,6 @@ import {
   getRstPwdSendEmailButton,
 } from "../locators/requestReset.js";
 import type { NewPasswordAlgorithm } from "../types/password.type.js";
-import { sanitizeEmail } from "../utils.js";
 
 export function generateNewPassword(
   algorithm: NewPasswordAlgorithm = "random",
@@ -134,14 +136,18 @@ export async function handleResetPassword(
   page: Page,
   payload: { email: string; newPassword: string },
   log: (level: LogLevel, message: string, context?: LogContext) => void,
-  subscribeSocketEvent: (eventName: string) => Promise<void>,
-  unsubscribeSocketEvent: (eventName: string) => Promise<void>,
-  waitEventResponse: <T>(eventName: string) => Promise<T>,
+  subscribeEmailContext: () => Promise<EmailContextSubscription>,
+  unsubscribeEmailContext: (subscriptionId: string) => Promise<void>,
+  waitEventResponse: (
+    eventName: string,
+    onReconnect: () => Promise<void>,
+  ) => Promise<EmailContextEvent>,
+  signal?: AbortSignal,
 ) {
-  const eventName = `${sanitizeEmail(payload.email)}:NETFLIX_REQ_RESET_PASSWORD`;
+  let subscription: EmailContextSubscription | undefined;
   let isResetPasswordSuccess = false;
   try {
-    await subscribeSocketEvent(eventName);
+    subscription = await subscribeEmailContext();
 
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (attempt > 1) {
@@ -152,7 +158,7 @@ export async function handleResetPassword(
       await getRstPwdEmailRadio(page).click();
       const emailInput = getRstPwdEmailInput(page);
       await emailInput.click();
-      await sleep(300 + Math.random() * 200);
+      await sleep(300 + Math.random() * 200, signal);
       await emailInput.pressSequentially(payload.email, {
         delay: 50 + Math.random() * 50,
       });
@@ -170,7 +176,7 @@ export async function handleResetPassword(
         getRstPwdEmailSentTitle(page)
           .waitFor({ state: "visible", timeout: 16_000 })
           .then(() => "success" as const),
-        sleep(15_000).then(() => "timeout" as const),
+        sleep(15_000, signal).then(() => "timeout" as const),
       ]);
       if (resetStatus !== "success") {
         let msg = "";
@@ -196,36 +202,25 @@ export async function handleResetPassword(
         continue;
       }
 
-      const eventResponse = await waitEventResponse(eventName);
-      let eventObj: SocketEmailEventData | null;
-      if (typeof eventResponse === "string") {
-        try {
-          eventObj = JSON.parse(eventResponse);
-        } catch {
-          eventObj = null;
-        }
-      } else {
-        eventObj = eventResponse as unknown as SocketEmailEventData;
-      }
-
-      if (!eventObj) {
-        log("error", "Format email reset link tidak valid");
-        throw new Error("Parse email reset link json failed");
-      }
-
-      const resetLink = eventObj.data;
+      const eventResponse = await waitEventResponse(
+        subscription.eventName,
+        async () => {
+          subscription = await subscribeEmailContext();
+        },
+      );
+      const resetLink = eventResponse.data;
 
       await page.goto(resetLink, { waitUntil: "domcontentloaded" });
       const newPwdInput = getPwdNewPasswordInput(page);
       await newPwdInput.click();
-      await sleep(300 + Math.random() * 200);
+      await sleep(300 + Math.random() * 200, signal);
       await newPwdInput.pressSequentially(payload.newPassword, {
         delay: 50 + Math.random() * 50,
       });
 
       const confirmPwdInput = getPwdConfirmNewPasswordInput(page);
       await confirmPwdInput.click();
-      await sleep(300 + Math.random() * 200);
+      await sleep(300 + Math.random() * 200, signal);
       await confirmPwdInput.pressSequentially(payload.newPassword, {
         delay: 50 + Math.random() * 50,
       });
@@ -248,7 +243,7 @@ export async function handleResetPassword(
         alert
           .waitFor({ state: "visible", timeout: 91_000 })
           .then(() => "failed" as const),
-        sleep(90_000).then(() => "timeout" as const),
+        sleep(90_000, signal).then(() => "timeout" as const),
       ]);
 
       if (resetPasswordStatus === "success") {
@@ -276,7 +271,9 @@ export async function handleResetPassword(
     log("error", `error reset password: ${(error as Error).message}`);
     throw error;
   } finally {
-    await unsubscribeSocketEvent(eventName);
+    if (subscription) {
+      await unsubscribeEmailContext(subscription.subscriptionId);
+    }
   }
 }
 
@@ -284,27 +281,28 @@ export async function handleChangePassword(
   page: Page,
   payload: { email: string; password: string; newPassword: string },
   log: (level: LogLevel, message: string, context?: LogContext) => void,
+  signal?: AbortSignal,
 ) {
   try {
     await page.goto(CHANGE_PASSWORD_URL, { waitUntil: "domcontentloaded" });
 
     const currentPwdInput = getPwdCurrentPasswordInput(page);
     await currentPwdInput.click();
-    await sleep(300 + Math.random() * 200);
+    await sleep(300 + Math.random() * 200, signal);
     await currentPwdInput.pressSequentially(payload.password, {
       delay: 50 + Math.random() * 50,
     });
 
     const newPwdInput = getPwdNewPasswordInput(page);
     await newPwdInput.click();
-    await sleep(300 + Math.random() * 200);
+    await sleep(300 + Math.random() * 200, signal);
     await newPwdInput.pressSequentially(payload.newPassword, {
       delay: 50 + Math.random() * 50,
     });
 
     const confirmPwdInput = getPwdConfirmNewPasswordInput(page);
     await confirmPwdInput.click();
-    await sleep(300 + Math.random() * 200);
+    await sleep(300 + Math.random() * 200, signal);
     await confirmPwdInput.pressSequentially(payload.newPassword, {
       delay: 50 + Math.random() * 50,
     });

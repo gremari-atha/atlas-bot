@@ -1,7 +1,9 @@
 import { BaseModule } from "../../core/BaseModule.js";
 import type { ModuleConfig } from "../../types/config.type.js";
+import type { EmailContextEvent } from "../../types/connector.type.js";
 import type { ModuleDependencies } from "../../types/module.type.js";
 import type { Task } from "../../types/task.type.js";
+import { type EmailSubject, getEmailSubjectsByContext } from "./api.js";
 import { CHANGE_PASSWORD_URL, CLEAR_COOKIE_URL } from "./constants.js";
 import {
   getLoginState,
@@ -18,10 +20,10 @@ import { getPwdCurrentPasswordInput } from "./locators/changePassword.js";
 import type { NetflixConfig } from "./types/config.type.js";
 import type { ResetPasswordPayload } from "./types/payload.type.js";
 import { sanitizeEmail } from "./utils.js";
-import { getEmailSubjectsByContext } from "./api.js";
 
 export class NetflixModule extends BaseModule {
   private moduleConfig: NetflixConfig;
+  private processedEmailEventIds = new Set<string>();
 
   constructor(
     deps: ModuleDependencies,
@@ -86,26 +88,29 @@ export class NetflixModule extends BaseModule {
 
     // Fetch contexts from module config
     const mfaCtx = this.moduleConfig.mfa_context || "NETFLIX_MFA";
-    const resetCtx = this.moduleConfig.req_reset_password_context || "NETFLIX_REQ_RESET_PASSWORD";
+    const resetCtx =
+      this.moduleConfig.req_reset_password_context ||
+      "NETFLIX_REQ_RESET_PASSWORD";
 
     // Fetch email subjects for the contexts
-    let mfaSubjects: string[] = [];
-    let resetSubjects: string[] = [];
+    let mfaRules: EmailSubject[] = [];
+    let resetRules: EmailSubject[] = [];
     try {
       const subjects = await getEmailSubjectsByContext(
         this.apiBaseUrl,
         this.authCredentials,
         [mfaCtx, resetCtx],
+        task.signal,
       );
-      mfaSubjects = subjects
-        .filter((s) => s.context === mfaCtx)
-        .map((s) => s.subject);
-      resetSubjects = subjects
-        .filter((s) => s.context === resetCtx)
-        .map((s) => s.subject);
-      this.logger.info(`Loaded subjects - MFA: ${JSON.stringify(mfaSubjects)}, Reset: ${JSON.stringify(resetSubjects)}`);
+      mfaRules = subjects.filter((s) => s.context === mfaCtx);
+      resetRules = subjects.filter((s) => s.context === resetCtx);
+      this.logger.info(
+        `Loaded email rules - MFA: ${mfaRules.length}, Reset: ${resetRules.length}`,
+      );
     } catch (err) {
-      this.logger.error(`Gagal memuat email subjects dari API: ${err instanceof Error ? err.message : String(err)}`);
+      this.logger.error(
+        `Gagal memuat email subjects dari API: ${err instanceof Error ? err.message : String(err)}`,
+      );
       throw err;
     }
 
@@ -127,8 +132,9 @@ export class NetflixModule extends BaseModule {
       if (loginState === "logout") {
         this.logger.info("Belum login, melanjutkan login");
         try {
-          await handleLoginPwdNetflix(page, { email, password });
+          await handleLoginPwdNetflix(page, { email, password }, task.signal);
         } catch {
+          task.signal.throwIfAborted();
           this.logger.error("Gagal login, fallback dengan reset password");
           await page.goto(CLEAR_COOKIE_URL, { waitUntil: "domcontentloaded" });
           await handleResetPassword(
@@ -140,11 +146,21 @@ export class NetflixModule extends BaseModule {
             (level, message, context) => {
               this.logger.log(level, message, context);
             },
-            (eventName) => this.subscribeSocketEvent(sanitizeEmail(email)),
-            (eventName) => this.unsubscribeSocketEvent(sanitizeEmail(email)),
-            (eventName) => {
-              return this.waitForEmailEvent(sanitizeEmail(email), resetSubjects, 300_000, task.id);
+            () => this.subscribeEmailContext(email, resetCtx, task.id),
+            (subscriptionId) => this.unsubscribeEmailContext(subscriptionId),
+            (eventName, onReconnect) => {
+              return this.waitForEmailEvent(
+                eventName,
+                resetRules,
+                email,
+                resetCtx,
+                "NETFLIX_URL_EXTRACT",
+                300_000,
+                task.id,
+                onReconnect,
+              );
             },
+            task.signal,
           );
           return await sendNewPasswordToServer(
             {
@@ -160,6 +176,7 @@ export class NetflixModule extends BaseModule {
             (level, message, context, logToDb) => {
               this.logger.log(level, message, context, logToDb);
             },
+            task.signal,
           );
         }
       }
@@ -172,8 +189,10 @@ export class NetflixModule extends BaseModule {
           (level, message, context) => {
             this.logger.log(level, message, context);
           },
+          task.signal,
         );
       } catch {
+        task.signal.throwIfAborted();
         this.logger.error("Gagal mengubah password, melanjutkan MFA");
         await handleNetflixMFA(
           page,
@@ -181,9 +200,20 @@ export class NetflixModule extends BaseModule {
           (level, message, context) => {
             this.logger.log(level, message, context);
           },
-          (eventName) => this.subscribeSocketEvent(sanitizeEmail(email)),
-          (eventName) => this.unsubscribeSocketEvent(sanitizeEmail(email)),
-          (eventName) => this.waitForEmailEvent(sanitizeEmail(email), mfaSubjects, 300_000, task.id),
+          () => this.subscribeEmailContext(email, mfaCtx, task.id),
+          (subscriptionId) => this.unsubscribeEmailContext(subscriptionId),
+          (eventName, onReconnect) =>
+            this.waitForEmailEvent(
+              eventName,
+              mfaRules,
+              email,
+              mfaCtx,
+              "OTP_EXTRACT",
+              300_000,
+              task.id,
+              onReconnect,
+            ),
+          task.signal,
         );
 
         this.logger.info("MFA berhasil, mengulangi ubah password");
@@ -193,12 +223,11 @@ export class NetflixModule extends BaseModule {
           (level, message, context) => {
             this.logger.log(level, message, context);
           },
+          task.signal,
         );
       }
 
-      this.logger.info(
-        `Password Netflix ${email} berhasil diubah: ${newPassword}`,
-      );
+      this.logger.info(`Password Netflix ${email} berhasil diubah`);
       await sendNewPasswordToServer(
         {
           apiBaseUrl: this.apiBaseUrl,
@@ -213,6 +242,7 @@ export class NetflixModule extends BaseModule {
         (level, message, context, logToDb) => {
           this.logger.log(level, message, context, logToDb);
         },
+        task.signal,
       );
     } catch (error) {
       this.logger.error(
@@ -226,49 +256,150 @@ export class NetflixModule extends BaseModule {
       );
       throw error;
     } finally {
-      await this.saveSession(contextName);
-      await page.close();
-      const ctx = this.getContextByName(contextName);
-      if (ctx) {
-        await ctx.close();
-        this.invalidateContext(contextName);
+      try {
+        await this.saveSession(contextName);
+      } catch (error) {
+        this.logger.warn(
+          `Failed to save Netflix session: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } finally {
+        await page.close().catch(() => {});
+        const ctx = this.getContextByName(contextName);
+        if (ctx) {
+          await ctx.close().catch(() => {});
+          this.invalidateContext(contextName);
+        }
       }
     }
   }
 
   private async waitForEmailEvent(
-    channelName: string,
-    subjects: string[],
+    eventName: string,
+    rules: EmailSubject[],
+    mailbox: string,
+    context: string,
+    expectedExtractMethod: "OTP_EXTRACT" | "NETFLIX_URL_EXTRACT",
     timeout: number,
     taskId?: string,
-  ): Promise<any> {
+    onReconnect?: () => Promise<void>,
+  ): Promise<EmailContextEvent> {
     const startTime = Date.now();
     while (Date.now() - startTime < timeout) {
       const timeLeft = timeout - (Date.now() - startTime);
       if (timeLeft <= 0) break;
 
-      const event = await this.waitForSocketEvent<any>(channelName, timeLeft, taskId);
-      let eventObj: any;
+      const event = await this.waitForSocketEvent<unknown>(
+        eventName,
+        timeLeft,
+        taskId,
+        onReconnect,
+      );
+      let eventObj: unknown;
       if (typeof event === "string") {
         try {
           eventObj = JSON.parse(event);
         } catch {
-          eventObj = event;
+          throw new Error("Email context event is not valid JSON");
         }
       } else {
         eventObj = event;
       }
 
-      if (eventObj && eventObj.subject) {
-        const matches = subjects.some(
-          (sub) => eventObj.subject.toLowerCase() === sub.toLowerCase()
+      let emailEvent: EmailContextEvent;
+      try {
+        emailEvent = this.validateEmailContextEvent(
+          eventObj,
+          mailbox,
+          context,
+          expectedExtractMethod,
+          startTime,
         );
-        if (matches) {
-          return eventObj;
-        }
+      } catch (error) {
+        this.logger.warn(
+          `Ignoring invalid email context event: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        continue;
       }
-      this.logger.info(`Received email but subject did not match. Retrying... Subject: "${eventObj?.subject}"`);
+      if (this.processedEmailEventIds.has(emailEvent.event_id)) {
+        this.logger.debug(
+          `Ignoring duplicate email context event ${emailEvent.event_id}`,
+        );
+        continue;
+      }
+      this.processedEmailEventIds.add(emailEvent.event_id);
+      if (this.processedEmailEventIds.size > 1000) {
+        const oldest = this.processedEmailEventIds.values().next().value;
+        if (oldest) this.processedEmailEventIds.delete(oldest);
+      }
+
+      const matches = rules.some(
+        (rule) =>
+          rule.extract_method === expectedExtractMethod &&
+          emailEvent.subject.toLowerCase() === rule.subject.toLowerCase(),
+      );
+      if (matches) {
+        return emailEvent;
+      }
+      this.logger.info(
+        `Received email but subject did not match. Retrying... Subject: "${emailEvent.subject}"`,
+      );
     }
     throw new Error(`Timeout waiting for email with matching subject.`);
+  }
+
+  private validateEmailContextEvent(
+    value: unknown,
+    mailbox: string,
+    context: string,
+    expectedExtractMethod: "OTP_EXTRACT" | "NETFLIX_URL_EXTRACT",
+    requestStartedAt: number,
+  ): EmailContextEvent {
+    if (!value || typeof value !== "object") {
+      throw new Error("Invalid email context event payload");
+    }
+    const event = value as Partial<EmailContextEvent>;
+    if (
+      event.version !== 1 ||
+      typeof event.event_id !== "string" ||
+      !event.event_id ||
+      typeof event.tenant_id !== "string" ||
+      !event.tenant_id ||
+      typeof event.mailbox_email !== "string" ||
+      event.mailbox_email.toLowerCase() !== mailbox.trim().toLowerCase() ||
+      event.context !== context ||
+      typeof event.occurred_at !== "string" ||
+      Number.isNaN(Date.parse(event.occurred_at)) ||
+      typeof event.subject !== "string" ||
+      !event.subject ||
+      event.extract_method !== expectedExtractMethod ||
+      typeof event.data !== "string"
+    ) {
+      throw new Error("Invalid EmailContextEvent v1 payload");
+    }
+    const occurredAt = Date.parse(event.occurred_at);
+    if (occurredAt < requestStartedAt - 120_000) {
+      throw new Error("Email context event predates the current request");
+    }
+    if (expectedExtractMethod === "OTP_EXTRACT") {
+      if (!/^\d{4,8}$/.test(event.data)) {
+        throw new Error("Netflix MFA event contains an invalid OTP");
+      }
+    } else {
+      let resetUrl: URL;
+      try {
+        resetUrl = new URL(event.data);
+      } catch {
+        throw new Error("Netflix reset event contains an invalid URL");
+      }
+      const hostname = resetUrl.hostname.toLowerCase();
+      if (
+        resetUrl.protocol !== "https:" ||
+        (hostname !== "netflix.com" && !hostname.endsWith(".netflix.com")) ||
+        !resetUrl.pathname.toLowerCase().includes("password")
+      ) {
+        throw new Error("Netflix reset URL is not an approved Netflix URL");
+      }
+    }
+    return event as EmailContextEvent;
   }
 }

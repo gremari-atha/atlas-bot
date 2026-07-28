@@ -48,6 +48,7 @@ export const moduleSchemas: ModuleSchema[] = [
         label: "Password",
         type: "password",
         required: true,
+        secret: true,
         defaultValue: "",
       },
       {

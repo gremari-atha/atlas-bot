@@ -5,6 +5,7 @@ export async function updateNetflixAccountStatus(
   credentials: AuthCredentials,
   accountId: string,
   newPassword: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const headers = authHeaders(credentials);
   const url = new URL(`account/${accountId}`, apiBaseUrl);
@@ -13,11 +14,12 @@ export async function updateNetflixAccountStatus(
     method: "PATCH",
     headers,
     body: JSON.stringify({ status: "ready", account_password: newPassword }),
+    signal,
   });
 
   if (!res.ok) {
-    const data = (await res.json()) as unknown as { message: string };
-    throw new Error(data.message);
+    const data = (await res.json()) as { error?: string; message?: string };
+    throw new Error(data.error ?? data.message ?? res.statusText);
   }
 }
 
@@ -32,6 +34,7 @@ export async function getEmailSubjectsByContext(
   apiBaseUrl: string,
   credentials: AuthCredentials,
   contexts: string[],
+  signal?: AbortSignal,
 ): Promise<EmailSubject[]> {
   const headers = authHeaders(credentials);
   const url = new URL("email-subject", apiBaseUrl);
@@ -41,13 +44,17 @@ export async function getEmailSubjectsByContext(
   const res = await fetch(url, {
     method: "GET",
     headers,
+    signal,
   });
 
   if (!res.ok) {
-    const data = (await res.json()) as unknown as { message: string };
-    throw new Error(data.message);
+    const data = (await res.json()) as { error?: string; message?: string };
+    throw new Error(data.error ?? data.message ?? res.statusText);
   }
 
-  const payload = (await res.json()) as { items: EmailSubject[] };
-  return payload.items;
+  const payload = (await res.json()) as { data?: EmailSubject[] };
+  if (!Array.isArray(payload.data)) {
+    throw new Error("Invalid email subject response from API");
+  }
+  return payload.data;
 }

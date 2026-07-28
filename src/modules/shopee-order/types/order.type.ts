@@ -10,4 +10,6 @@ export interface OrderRecord {
   orderId: string;
   status: OrderStatus;
   createdAt: string;
+  taskId: string | null;
+  updatedAt: string;
 }

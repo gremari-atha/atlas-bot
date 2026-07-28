@@ -2,6 +2,7 @@
  * Database - SQLite wrapper with system tables
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import DatabaseConstructor, {
@@ -41,6 +42,7 @@ export class Database {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sys_tasks (
         id TEXT PRIMARY KEY,
+        execution_id TEXT,
         module_instance_id TEXT NOT NULL,
         type TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'INTERNAL',
@@ -63,6 +65,58 @@ export class Database {
       );
     } catch {
       // Kolom mungkin sudah ada, abaikan
+    }
+
+    const taskColumns = new Set(
+      this.all<{ name: string }>("PRAGMA table_info(sys_tasks)").map(
+        ({ name }) => name,
+      ),
+    );
+    if (!taskColumns.has("execution_id")) {
+      this.db.exec("ALTER TABLE sys_tasks ADD COLUMN execution_id TEXT");
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sys_task_reports (
+        completion_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('COMPLETED', 'FAILED')),
+        message TEXT,
+        state TEXT NOT NULL DEFAULT 'PENDING' CHECK (state IN ('PENDING', 'ACKED')),
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at TEXT,
+        acked_at TEXT,
+        ack_error TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(task_id, execution_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_reports_state
+        ON sys_task_reports(state, created_at);
+    `);
+
+    // Preserve completions created by older bot versions without inventing an
+    // execution identity the old schema never stored.
+    const legacyReports = this.all<{
+      id: string;
+      status: "COMPLETED" | "FAILED";
+      error: string | null;
+    }>(
+      `SELECT id, status, error FROM sys_tasks
+       WHERE source = 'EXTERNAL'
+         AND status IN ('COMPLETED', 'FAILED')
+         AND reported = 0
+         AND NOT EXISTS (
+           SELECT 1 FROM sys_task_reports WHERE task_id = sys_tasks.id
+         )`,
+    );
+    for (const task of legacyReports) {
+      this.run(
+        `INSERT INTO sys_task_reports
+          (completion_id, task_id, execution_id, status, message)
+         VALUES (?, ?, '', ?, ?)`,
+        [randomUUID(), task.id, task.status, task.error],
+      );
     }
 
     // Create index for faster queue queries

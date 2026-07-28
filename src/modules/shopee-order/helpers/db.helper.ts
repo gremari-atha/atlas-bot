@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import type { Database } from "../../../core/Database.js";
 import type { OrderRecord, OrderStatus } from "../types/order.type.js";
+
+type EnqueueOrderTask = (taskId: string, order: OrderRecord) => void;
 
 export function addNewOrder(
   db: Database,
@@ -7,8 +10,8 @@ export function addNewOrder(
   orderId: string,
 ): void {
   db.run(
-    `INSERT INTO orders (module_instance_id, orderId, status)
-       VALUES (?, ?, ?)
+    `INSERT INTO orders (module_instance_id, orderId, status, updatedAt)
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP)
        ON CONFLICT(orderId, module_instance_id)
        DO NOTHING`,
     [instanceId, orderId, "queued"],
@@ -20,19 +23,24 @@ export function updateOrderStatus(
   instanceId: string,
   orderId: string,
   status: OrderStatus,
-): void {
-  db.run(
-    `INSERT INTO orders (module_instance_id, orderId, status)
-      VALUES (?, ?, ?)
-      ON CONFLICT(orderId, module_instance_id)
-      DO UPDATE SET status = excluded.status`,
-    [instanceId, orderId, status],
+  taskId?: string,
+): boolean {
+  const result = db.run(
+    `UPDATE orders
+     SET status = ?, updatedAt = CURRENT_TIMESTAMP
+     WHERE module_instance_id = ?
+       AND orderId = ?
+       AND status NOT IN ('success', 'failed')
+       AND (? IS NULL OR taskId = ?)`,
+    [status, instanceId, orderId, taskId ?? null, taskId ?? null],
   );
+  return result.changes === 1;
 }
 
 export function claimQueuedOrdersForEnqueue(
   db: Database,
   instanceId: string,
+  enqueueTask: EnqueueOrderTask,
 ): OrderRecord[] {
   return db.transaction(() => {
     const queuedOrders = db.all<OrderRecord>(
@@ -42,22 +50,84 @@ export function claimQueuedOrdersForEnqueue(
       [instanceId],
     );
 
-    if (!queuedOrders.length) {
-      return [];
+    const claimedOrders: OrderRecord[] = [];
+    for (const order of queuedOrders) {
+      const taskId = randomUUID();
+      const result = db.run(
+        `UPDATE orders
+         SET status = 'enqueued', taskId = ?, updatedAt = CURRENT_TIMESTAMP
+         WHERE module_instance_id = ? AND orderId = ? AND status = 'queued'`,
+        [taskId, instanceId, order.orderId],
+      );
+      if (result.changes !== 1) continue;
+
+      const claimedOrder: OrderRecord = {
+        ...order,
+        status: "enqueued",
+        taskId,
+        updatedAt: new Date().toISOString(),
+      };
+      enqueueTask(taskId, claimedOrder);
+      claimedOrders.push(claimedOrder);
     }
 
-    db.run(
-      `UPDATE orders
-        SET status = 'enqueued'
-        WHERE module_instance_id = ?
-        AND status = 'queued'`,
+    return claimedOrders;
+  });
+}
+
+export function recoverOrphanedOrders(
+  db: Database,
+  instanceId: string,
+  enqueueTask: EnqueueOrderTask,
+): number {
+  return db.transaction(() => {
+    const orders = db.all<OrderRecord>(
+      `SELECT * FROM orders
+       WHERE module_instance_id = ?
+         AND status IN ('queued', 'enqueued', 'processing')`,
       [instanceId],
     );
+    let recovered = 0;
 
-    return queuedOrders.map((order) => ({
-      ...order,
-      status: "enqueued" as const,
-    }));
+    for (const order of orders) {
+      const linkedTask = order.taskId
+        ? db.get<{
+            module_instance_id: string;
+            status: string;
+            type: string;
+          }>(
+            `SELECT module_instance_id, status, type FROM sys_tasks WHERE id = ?`,
+            [order.taskId],
+          )
+        : undefined;
+      const hasResumableTask =
+        linkedTask?.module_instance_id === instanceId &&
+        linkedTask.type === "processOrder" &&
+        (linkedTask.status === "PENDING" || linkedTask.status === "RUNNING");
+      if (hasResumableTask) continue;
+
+      const taskId = randomUUID();
+      const nextStatus = order.status === "queued" ? "enqueued" : order.status;
+      const result = db.run(
+        `UPDATE orders
+         SET status = ?, taskId = ?, updatedAt = CURRENT_TIMESTAMP
+         WHERE module_instance_id = ?
+           AND orderId = ?
+           AND status IN ('queued', 'enqueued', 'processing')`,
+        [nextStatus, taskId, instanceId, order.orderId],
+      );
+      if (result.changes !== 1) continue;
+
+      enqueueTask(taskId, {
+        ...order,
+        status: nextStatus,
+        taskId,
+        updatedAt: new Date().toISOString(),
+      });
+      recovered++;
+    }
+
+    return recovered;
   });
 }
 
@@ -65,17 +135,37 @@ export function claimOrderForProcessing(
   db: Database,
   instanceId: string,
   orderId: string,
+  taskId: string,
 ): boolean {
   const result = db.run(
     `UPDATE orders
-      SET status = 'processing'
+      SET status = 'processing', updatedAt = CURRENT_TIMESTAMP
       WHERE module_instance_id = ?
       AND orderId = ?
-      AND status = 'enqueued'`,
-    [instanceId, orderId],
+      AND taskId = ?
+      AND status IN ('enqueued', 'processing')`,
+    [instanceId, orderId, taskId],
   );
 
   return result.changes > 0;
+}
+
+export function releaseOrderForRetry(
+  db: Database,
+  instanceId: string,
+  orderId: string,
+  taskId: string,
+): boolean {
+  const result = db.run(
+    `UPDATE orders
+     SET status = 'queued', taskId = NULL, updatedAt = CURRENT_TIMESTAMP
+     WHERE module_instance_id = ?
+       AND orderId = ?
+       AND taskId = ?
+       AND status IN ('enqueued', 'processing')`,
+    [instanceId, orderId, taskId],
+  );
+  return result.changes === 1;
 }
 
 export function getOrder(

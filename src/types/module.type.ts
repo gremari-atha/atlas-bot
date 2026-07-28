@@ -28,6 +28,7 @@ export interface FieldSchema {
     | "array"
     | "select";
   required?: boolean;
+  secret?: boolean;
   options?: { value: string; label: string }[];
   defaultValue?: unknown;
 }

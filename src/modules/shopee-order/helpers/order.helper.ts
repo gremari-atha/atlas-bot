@@ -183,7 +183,10 @@ export async function extractTotalPrice(page: Page): Promise<number> {
   );
 }
 
-export async function processShipping(page: Page): Promise<"jkt" | "jkp"> {
+export async function processShipping(
+  page: Page,
+  signal?: AbortSignal,
+): Promise<"jkt" | "jkp"> {
   const kirimButton = getKirimButton(page);
   const aturPengirimanButton = getAturPengirimanButton(page);
 
@@ -222,12 +225,12 @@ export async function processShipping(page: Page): Promise<"jkt" | "jkp"> {
   if (jasaKirim === "jkt") {
     await Promise.race([
       jktAccButton.waitFor({ state: "hidden" }),
-      sleep(MIN_WAIT_TIME_MS),
+      sleep(MIN_WAIT_TIME_MS, signal),
     ]);
   } else {
     await Promise.race([
       jkpAccButton.waitFor({ state: "hidden" }),
-      sleep(MIN_WAIT_TIME_MS),
+      sleep(MIN_WAIT_TIME_MS, signal),
     ]);
   }
 

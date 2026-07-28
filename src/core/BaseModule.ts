@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import type { BrowserContext } from "playwright";
 import type { ModuleConfig } from "../types/config.type.js";
+import type { EmailContextSubscription } from "../types/connector.type.js";
 import type { ModuleDependencies } from "../types/module.type.ts";
 import type { Task } from "../types/task.type.js";
 import {
@@ -14,6 +15,7 @@ import {
   getStorageStatePath,
   saveStorageState,
 } from "../utils/browser.js";
+import { getAbortReason, sleep } from "../utils/time.js";
 import type { AuthCredentials } from "./auth.js";
 import type { Database } from "./Database.ts";
 import type { EventBus } from "./EventBus.ts";
@@ -33,11 +35,16 @@ export abstract class BaseModule {
 
   protected socketClientId: string | null = null;
   protected isSocketConnected: boolean = false;
+  private readonly socketStatusHandler: (data: {
+    clientId: string | null;
+    isConnected: boolean;
+  }) => void;
 
   // Browser context management (browser is global singleton)
   private static readonly DEFAULT_CONTEXT_NAME = "default";
   protected browserContexts: Map<string, BrowserContext | null> = new Map();
   private isRunning: boolean = false;
+  private cleanupPromise: Promise<void> | null = null;
 
   constructor(
     deps: ModuleDependencies,
@@ -53,14 +60,11 @@ export abstract class BaseModule {
     this.instanceId = instanceId;
     this.config = config;
 
-    // Listen for socket status updates
-    this.eventBus.on(
-      "socket:status",
-      (data: { clientId: string | null; isConnected: boolean }) => {
-        this.socketClientId = data.clientId;
-        this.isSocketConnected = data.isConnected;
-      },
-    );
+    this.socketStatusHandler = (data) => {
+      this.socketClientId = data.clientId;
+      this.isSocketConnected = data.isConnected;
+    };
+    this.eventBus.on("socket:status", this.socketStatusHandler);
 
     // Request initial status in case socket is already connected
     this.eventBus.emit("socket:request-status");
@@ -177,8 +181,20 @@ export abstract class BaseModule {
    * Save all context sessions
    */
   async saveAllSessions(): Promise<void> {
+    const errors: unknown[] = [];
     for (const [contextName] of this.browserContexts) {
-      await this.saveSession(contextName);
+      try {
+        await this.saveSession(contextName);
+      } catch (error) {
+        errors.push(error);
+        this.logger.warn(
+          `Failed to save session '${contextName}': ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    if (errors.length) {
+      throw new AggregateError(errors, "Failed to save one or more sessions");
     }
   }
 
@@ -205,21 +221,35 @@ export abstract class BaseModule {
    * Note: Only closes context, global browser is managed by TaskManager
    */
   protected async cleanup(): Promise<void> {
-    this.setRunning(false);
-
-    // Save all sessions
-    await this.saveAllSessions();
-
-    // Close all contexts
-    for (const [contextName, context] of this.browserContexts) {
-      if (context) {
-        await closeContext(context);
-      }
-      this.logger.debug(`Context '${contextName}' closed`);
+    if (this.cleanupPromise) {
+      return this.cleanupPromise;
     }
-    this.browserContexts.clear();
 
-    this.logger.info("Module cleanup completed");
+    this.cleanupPromise = (async () => {
+      this.setRunning(false);
+      this.eventBus.off("socket:status", this.socketStatusHandler);
+
+      try {
+        await this.saveAllSessions();
+      } catch (error) {
+        this.logger.warn(
+          `Module session save failed during cleanup: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } finally {
+        const contexts = Array.from(this.browserContexts.entries());
+        this.browserContexts.clear();
+        for (const [contextName, context] of contexts) {
+          if (context) {
+            await closeContext(context);
+          }
+          this.logger.debug(`Context '${contextName}' closed`);
+        }
+      }
+
+      this.logger.info("Module cleanup completed");
+    })();
+
+    return this.cleanupPromise;
   }
 
   /**
@@ -256,7 +286,7 @@ export abstract class BaseModule {
     type: "confirm" | "boolean" | "select" | "text" | "number",
     prompt: string,
     options?: string[],
-  ): Promise<any> {
+  ): Promise<unknown> {
     return this.taskManager.waitForUserInput(taskId, type, prompt, options);
   }
 
@@ -294,45 +324,36 @@ export abstract class BaseModule {
   }
 
   /**
-   * Wait for an event from EventBus with reactive timeout from TaskManager
-   * Uses task:timeout event as abort signal instead of internal timer
+   * Wait for an event from EventBus until the task resolves or is aborted.
    * @param taskId - The current task ID for matching timeout signal
    * @param eventName - The event name to wait for
    * @returns Promise that resolves with event data or rejects on timeout
    */
   protected waitForTaskEvent<T>(taskId: string, eventName: string): Promise<T> {
+    const signal = this.taskManager.getTaskSignal(taskId);
     return new Promise<T>((resolve, reject) => {
-      // Handlers that will be registered
-      let successHandler: ((data: T) => void) | null = null;
-      let timeoutHandler: ((data: { taskId: string }) => void) | null = null;
+      if (signal?.aborted) {
+        reject(getAbortReason(signal));
+        return;
+      }
 
-      // Cleanup function to remove all listeners
       const cleanup = () => {
-        if (successHandler) {
-          this.eventBus.off(eventName, successHandler);
-        }
-        if (timeoutHandler) {
-          this.eventBus.off("task:timeout", timeoutHandler);
-        }
+        this.eventBus.off(eventName, successHandler);
+        signal?.removeEventListener("abort", abortHandler);
       };
 
-      // Success handler - resolve and cleanup
-      successHandler = (data: T) => {
+      const successHandler = (data: T) => {
         cleanup();
         resolve(data);
       };
 
-      // Timeout handler - check taskId match, reject and cleanup
-      timeoutHandler = (data: { taskId: string }) => {
-        if (data.taskId === taskId) {
-          cleanup();
-          reject(new Error("Task aborted by Manager: timeout"));
-        }
+      const abortHandler = () => {
+        cleanup();
+        reject(getAbortReason(signal as AbortSignal));
       };
 
-      // Register listeners
       this.eventBus.once(eventName, successHandler);
-      this.eventBus.on("task:timeout", timeoutHandler);
+      signal?.addEventListener("abort", abortHandler, { once: true });
     });
   }
 
@@ -340,60 +361,48 @@ export abstract class BaseModule {
     eventName: string,
     timeout: number,
     taskId?: string,
+    onReconnect?: () => Promise<void>,
   ): Promise<T> {
+    const signal = taskId ? this.taskManager.getTaskSignal(taskId) : undefined;
     return new Promise<T>((resolve, reject) => {
-      // Handlers that will be registered
-      let successHandler: ((data: T) => void) | null = null;
-      let socketStatusHandler:
-        | ((data: { clientId: string | null; isConnected: boolean }) => void)
-        | null = null;
-      let timeoutHandler: ((data: { taskId: string }) => void) | null = null;
-      let timeoutId: NodeJS.Timeout | null = null;
+      if (signal?.aborted) {
+        reject(getAbortReason(signal));
+        return;
+      }
 
-      // Cleanup function to remove all listeners
       const cleanup = () => {
-        if (successHandler) {
-          this.eventBus.off(eventName, successHandler);
-        }
-        if (socketStatusHandler) {
-          this.eventBus.off("socket:status", socketStatusHandler);
-        }
-        if (timeoutHandler) {
-          this.eventBus.off("task:timeout", timeoutHandler);
-        }
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-        }
+        this.eventBus.off(eventName, successHandler);
+        this.eventBus.off("socket:status", socketStatusHandler);
+        signal?.removeEventListener("abort", abortHandler);
+        clearTimeout(timeoutId);
       };
 
-      // Success handler - resolve and cleanup
-      successHandler = (data: T) => {
+      const successHandler = (data: T) => {
         cleanup();
         resolve(data);
       };
 
-      // Timeout handler (aborted by TaskManager)
-      if (taskId) {
-        timeoutHandler = (data: { taskId: string }) => {
-          if (data.taskId === taskId) {
-            cleanup();
-            reject(new Error("Task aborted by Manager: timeout"));
-          }
-        };
-        this.eventBus.on("task:timeout", timeoutHandler);
-      }
+      const abortHandler = () => {
+        cleanup();
+        reject(getAbortReason(signal as AbortSignal));
+      };
 
-      socketStatusHandler = async (status) => {
+      const socketStatusHandler = async (status: {
+        clientId: string | null;
+        isConnected: boolean;
+      }) => {
         if (status.isConnected) {
-          this.logger.info(
-            `Socket reconnected while waiting for event ${eventName}, resubscribing...`,
-          );
-          try {
-            await this.subscribeSocketEvent(eventName);
-          } catch (err) {
-            this.logger.error(
-              `Failed to resubscribe to ${eventName} after reconnect: ${err instanceof Error ? err.message : String(err)}`,
-            );
+          this.logger.info(`Socket reconnected while waiting for ${eventName}`);
+          if (onReconnect) {
+            try {
+              await onReconnect();
+            } catch (error) {
+              this.logger.error(
+                `Failed to restore subscription for ${eventName}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+              cleanup();
+              reject(error);
+            }
           }
         } else {
           this.logger.warn(
@@ -402,11 +411,11 @@ export abstract class BaseModule {
         }
       };
 
-      // Register listeners
       this.eventBus.once(eventName, successHandler);
       this.eventBus.on("socket:status", socketStatusHandler);
+      signal?.addEventListener("abort", abortHandler, { once: true });
 
-      timeoutId = setTimeout(() => {
+      const timeoutId = setTimeout(() => {
         cleanup();
         reject(new Error(`Wait for event ${eventName} error: timeout`));
       }, timeout);
@@ -494,6 +503,129 @@ export abstract class BaseModule {
     });
   }
 
+  protected async subscribeEmailContext(
+    mailbox: string,
+    context: string,
+    taskId?: string,
+  ): Promise<EmailContextSubscription> {
+    await this.waitForSocketConnection(taskId);
+    if (!this.isSocketConnected || !this.socketClientId) {
+      throw new Error(
+        `Failed to subscribe to email context ${context}: Socket is disconnected.`,
+      );
+    }
+
+    const requestId = randomUUID();
+    return new Promise<EmailContextSubscription>((resolve, reject) => {
+      const ackEventName = `socket:ack:${requestId}`;
+      const timeoutId = setTimeout(() => {
+        this.eventBus.off(ackEventName, handler);
+        reject(new Error(`Email context subscription ${context} timed out.`));
+      }, 10000);
+      const handler = (data: {
+        status: string;
+        subscriptionId?: string;
+        eventName?: string;
+        message?: string;
+      }) => {
+        clearTimeout(timeoutId);
+        this.eventBus.off(ackEventName, handler);
+        if (
+          data.status === "success" &&
+          data.subscriptionId &&
+          data.eventName
+        ) {
+          resolve({
+            subscriptionId: data.subscriptionId,
+            eventName: data.eventName,
+          });
+          return;
+        }
+        reject(
+          new Error(
+            `Email context subscription failed: ${data.message || "Invalid acknowledgement"}`,
+          ),
+        );
+      };
+
+      this.eventBus.on(ackEventName, handler);
+      this.eventBus.emit("socket:send", {
+        event: "subscribe-email-context",
+        data: { taskId, emailAddress: mailbox, context, requestId },
+      });
+    });
+  }
+
+  private waitForSocketConnection(taskId?: string): Promise<void> {
+    if (this.isSocketConnected && this.socketClientId) {
+      return Promise.resolve();
+    }
+
+    const signal = taskId ? this.taskManager.getTaskSignal(taskId) : undefined;
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(getAbortReason(signal));
+        return;
+      }
+
+      const cleanup = () => {
+        this.eventBus.off("socket:status", statusHandler);
+        signal?.removeEventListener("abort", abortHandler);
+      };
+      const statusHandler = (status: { isConnected: boolean }) => {
+        if (!status.isConnected) return;
+        cleanup();
+        resolve();
+      };
+      const abortHandler = () => {
+        cleanup();
+        reject(getAbortReason(signal as AbortSignal));
+      };
+
+      this.eventBus.on("socket:status", statusHandler);
+      signal?.addEventListener("abort", abortHandler, { once: true });
+    });
+  }
+
+  protected async unsubscribeEmailContext(
+    subscriptionId: string,
+  ): Promise<void> {
+    if (!this.isSocketConnected || !this.socketClientId) {
+      this.logger.warn(
+        `Skip unsubscribe for email subscription ${subscriptionId}: Socket disconnected.`,
+      );
+      return;
+    }
+
+    const requestId = randomUUID();
+    return new Promise<void>((resolve, reject) => {
+      const ackEventName = `socket:ack:${requestId}`;
+      const timeoutId = setTimeout(() => {
+        this.eventBus.off(ackEventName, handler);
+        reject(new Error("Email context unsubscription timed out."));
+      }, 10000);
+      const handler = (data: { status: string; message?: string }) => {
+        clearTimeout(timeoutId);
+        this.eventBus.off(ackEventName, handler);
+        if (data.status === "success") {
+          resolve();
+          return;
+        }
+        reject(
+          new Error(
+            `Email context unsubscription failed: ${data.message || "Unknown error"}`,
+          ),
+        );
+      };
+
+      this.eventBus.on(ackEventName, handler);
+      this.eventBus.emit("socket:send", {
+        event: "unsubscribe-email-context",
+        data: { subscriptionId, requestId },
+      });
+    });
+  }
+
   // ==========================================================================
   // Utility helpers
   // ==========================================================================
@@ -501,8 +633,8 @@ export abstract class BaseModule {
   /**
    * Sleep helper
    */
-  protected sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  protected sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return sleep(ms, signal);
   }
 
   /**

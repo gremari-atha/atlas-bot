@@ -2,17 +2,21 @@
  * Connector - Standard WebSocket client for external server communication
  */
 
+import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
 import type { AppConfig, ConnectorConfig } from "../types/config.type.js";
 import type {
   DispatchTaskData,
   EventData,
   RejectTaskData,
+  TaskDoneAckData,
   TaskDoneData,
 } from "../types/connector.type.js";
-import type { TaskInput, TaskSource } from "../types/task.type.js";
+import type { TaskReportRow, TaskRow } from "../types/database.type.js";
+import type { TaskInput } from "../types/task.type.js";
 import { type AuthCredentials, authHeaders } from "./auth.js";
 import { ConfigLoader } from "./ConfigLoader.js";
+import { mergeTransportConfig, sanitizeConfig } from "./config-transport.js";
 import type { Database } from "./Database.js";
 import type { EventBus } from "./EventBus.js";
 import type { Logger } from "./Logger.js";
@@ -43,9 +47,12 @@ export class Connector {
   private reconnectDelay = 1000;
   private maxReconnectDelay = 30000;
   private intentionalDisconnect = false;
+  private configUpdateQueue: Promise<void> = Promise.resolve();
 
   private pingInterval: NodeJS.Timeout | null = null;
   private pongTimeout: NodeJS.Timeout | null = null;
+  private reportRetryInterval: NodeJS.Timeout | null = null;
+  private isSendingReports = false;
 
   constructor(
     config: AppConfig,
@@ -116,88 +123,105 @@ export class Connector {
       });
 
       socket.on("message", (rawData) => {
-        try {
-          const parsed = JSON.parse(rawData.toString());
-          const { event, data } = parsed;
+        const messages = rawData
+          .toString()
+          .split("\n")
+          .filter((message) => message.trim() !== "");
 
-          if (event === "connect_error") {
-            const fatalErrors = [
-              "ValidationError",
-              "InternalServerError",
-              "InvalidTokenError",
-            ];
-            if (data && fatalErrors.includes(data.type)) {
-              this.intentionalDisconnect = true;
-              socket.close();
+        for (const message of messages) {
+          try {
+            const parsed = JSON.parse(message);
+            const { event, data } = parsed;
+
+            if (event === "connect_error") {
+              const fatalErrors = [
+                "ValidationError",
+                "InternalServerError",
+                "InvalidTokenError",
+              ];
+              if (data && fatalErrors.includes(data.type)) {
+                this.intentionalDisconnect = true;
+                socket.close();
+                if (!resolved) {
+                  resolved = true;
+                  reject(new Error(data.message));
+                }
+                return;
+              }
+            }
+
+            if (event === "connected") {
+              socket.id = data.id;
+              this.isConnected = true;
+              this.logger.info(
+                `Connected and authenticated with ID: ${data.id}`,
+              );
+              this.broadcastSocketStatus();
+              this.reconnectDelay = 1000;
+              this.startHeartbeat();
+              this.startReportRetryLoop();
+              this.sendPendingReports().catch((err) => {
+                this.logger.error(
+                  `Error syncing pending task reports: ${err.message}`,
+                );
+              });
               if (!resolved) {
                 resolved = true;
-                reject(new Error(data.message));
+                resolve();
               }
-              return;
+              continue;
             }
-          }
 
-          if (event === "connected") {
-            socket.id = data.id;
-            this.isConnected = true;
-            this.logger.info(`Connected and authenticated with ID: ${data.id}`);
-            this.broadcastSocketStatus();
-            this.reconnectDelay = 1000;
-            this.startHeartbeat();
-            this.syncOfflineTasks().catch((err) => {
-              this.logger.error(`Error syncing offline tasks: ${err.message}`);
-            });
-            if (!resolved) {
-              resolved = true;
-              resolve();
+            if (this.isConnected) {
+              switch (event) {
+                case "task-dispatch":
+                  this.handleTaskDispatch(data);
+                  break;
+                case "task-done-ack":
+                  this.handleTaskDoneAck(data);
+                  break;
+                case "event":
+                  this.handleEvent(data);
+                  break;
+                case "get_status":
+                  this.handleGetStatus(data);
+                  break;
+                case "bot:config-request":
+                  this.handleConfigRequest(data);
+                  break;
+                case "bot:config-update":
+                  this.handleConfigUpdate(data);
+                  break;
+                case "bot:standby":
+                  this.handleStandby(true);
+                  break;
+                case "bot:resume":
+                  this.handleStandby(false);
+                  break;
+                case "bot:restart":
+                  this.handleRestart();
+                  break;
+                case "command:input-response":
+                  this.eventBus.emit(
+                    `command:input:${data.commandId}`,
+                    data.value,
+                  );
+                  break;
+                case "subscribe-event-ack":
+                case "unsubscribe-event-ack":
+                case "subscribe-email-context-ack":
+                case "unsubscribe-email-context-ack":
+                  if (data?.requestId) {
+                    this.eventBus.emit(`socket:ack:${data.requestId}`, data);
+                  }
+                  break;
+              }
             }
-            return;
+          } catch (error) {
+            this.logger.error(
+              `Error parsing WS message: ${error instanceof Error ? error.message : String(error)}`,
+            );
           }
-
-          if (this.isConnected) {
-            switch (event) {
-              case "task-dispatch":
-                this.handleTaskDispatch(data);
-                break;
-              case "event":
-                this.handleEvent(data);
-                break;
-              case "get_status":
-                this.handleGetStatus(data);
-                break;
-              case "bot:config-request":
-                this.handleConfigRequest();
-                break;
-              case "bot:config-update":
-                this.handleConfigUpdate(data);
-                break;
-              case "bot:standby":
-                this.handleStandby(true);
-                break;
-              case "bot:resume":
-                this.handleStandby(false);
-                break;
-              case "bot:restart":
-                this.handleRestart();
-                break;
-              case "command:input-response":
-                this.eventBus.emit(
-                  `command:input:${data.commandId}`,
-                  data.value,
-                );
-                break;
-              case "subscribe-event-ack":
-              case "unsubscribe-event-ack":
-                if (data?.requestId) {
-                  this.eventBus.emit(`socket:ack:${data.requestId}`, data);
-                }
-                break;
-            }
-          }
-        } catch (error) {
-          this.logger.error(
-            `Error parsing WS message: ${error instanceof Error ? error.message : String(error)}`,
-          );
         }
       });
 
@@ -222,6 +246,7 @@ export class Connector {
   disconnect(): void {
     this.intentionalDisconnect = true;
     this.stopHeartbeat();
+    this.stopReportRetryLoop();
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
@@ -247,6 +272,7 @@ export class Connector {
   private handleClose(reason: string): void {
     this.isConnected = false;
     this.stopHeartbeat();
+    this.stopReportRetryLoop();
     this.logger.warn(`Disconnected from server: ${reason}`);
     this.broadcastSocketStatus();
 
@@ -277,24 +303,73 @@ export class Connector {
         `Received task-dispatch: ${data.taskId} for module ${data.module}`,
       );
 
+      const executionId = data.executionId ?? "";
       if (!data.module) {
-        this.emitTaskReject({
-          taskId: data.taskId,
-          message: "Module is required",
-        });
+        this.persistDispatchRejection(data, "Module is required");
         return;
       }
 
-      // Find module instance by module name
+      const existing = this.db.get<TaskRow>(
+        "SELECT * FROM sys_tasks WHERE id = ?",
+        [data.taskId],
+      );
+
       const result = this.taskManager.getModuleInstanceByModuleName(
         data.module,
       );
+      if (existing) {
+        if ((existing.execution_id ?? "") !== executionId) {
+          this.emitTaskReject({
+            taskId: data.taskId,
+            executionId,
+            message: "Task ID is already associated with another execution",
+          });
+          return;
+        }
+
+        const terminal =
+          existing.status === "COMPLETED" || existing.status === "FAILED";
+        const configuredModule = this.taskManager
+          .getConfig()
+          .modules.find(({ name }) => name === existing.module_instance_id);
+        const persistedRejectionMatches =
+          existing.module_instance_id ===
+          `__rejected__:${data.module ?? "unknown"}`;
+        const moduleMatches = configuredModule
+          ? configuredModule.module === data.module
+          : persistedRejectionMatches ||
+            result?.instanceId === existing.module_instance_id;
+        const incomingPayload = stableJson(data.payload ?? {});
+        let storedPayload: string;
+        try {
+          storedPayload = stableJson(JSON.parse(existing.payload));
+        } catch {
+          storedPayload = existing.payload;
+        }
+        const incomingType = data.type || "processTask";
+        if (
+          !moduleMatches ||
+          existing.type !== incomingType ||
+          storedPayload !== incomingPayload
+        ) {
+          this.emitTaskReject({
+            taskId: data.taskId,
+            executionId,
+            message: "Conflicting duplicate task dispatch",
+          });
+          return;
+        }
+
+        this.emitTaskAccept(data.taskId, executionId);
+        if (terminal) {
+          void this.sendTaskReport(data.taskId, executionId, true);
+        }
+        return;
+      }
+
       if (!result) {
         this.logger.error(`Module not found: ${data.module}`);
-        this.emitTaskReject({
-          taskId: data.taskId,
-          message: `Module not found: ${data.module}`,
-        });
+        this.persistDispatchRejection(data, `Module not found: ${data.module}`);
         return;
       }
 
@@ -303,6 +378,7 @@ export class Connector {
       // Enqueue task with server's taskId and EXTERNAL source
       const taskInput: TaskInput = {
         id: data.taskId,
+        executionId,
         moduleInstanceId: instanceId,
         type: data.type || "processTask",
         source: "EXTERNAL", // Mark as external task for status reporting
@@ -312,6 +388,7 @@ export class Connector {
       };
 
       this.taskManager.enqueueTask(taskInput);
+      this.emitTaskAccept(data.taskId, executionId);
       this.logger.info(
         `Task enqueued: ${data.taskId} for instance ${instanceId}`,
       );
@@ -321,8 +398,72 @@ export class Connector {
       );
       this.emitTaskReject({
         taskId: data.taskId,
+        executionId: data.executionId,
         message: error instanceof Error ? error.message : "Unknown error",
       });
+    }
+  }
+
+  private emitTaskAccept(taskId: string, executionId: string): void {
+    if (!this.socket || !this.isConnected) return;
+    try {
+      this.socket.send(
+        JSON.stringify({
+          event: "task-accept",
+          data: { taskId, executionId },
+        }),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Task ${taskId} is stored locally but task-accept could not be sent: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  private persistDispatchRejection(
+    data: DispatchTaskData,
+    message: string,
+  ): void {
+    const executionId = data.executionId ?? "";
+    if (!executionId) {
+      this.emitTaskReject({ taskId: data.taskId, executionId, message });
+      return;
+    }
+
+    try {
+      const completionId = randomUUID();
+      const now = new Date().toISOString();
+      this.db.transaction(() => {
+        this.db.run(
+          `INSERT INTO sys_tasks
+            (id, execution_id, module_instance_id, type, source, status, payload,
+             execute_at, created_at, completed_at, error, max_retries, retry_count, reported)
+           VALUES (?, ?, ?, ?, 'EXTERNAL', 'FAILED', ?, ?, ?, ?, ?, 0, 0, 0)`,
+          [
+            data.taskId,
+            executionId,
+            `__rejected__:${data.module ?? "unknown"}`,
+            data.type || "processTask",
+            JSON.stringify(data.payload ?? {}),
+            now,
+            now,
+            now,
+            message,
+          ],
+        );
+        this.db.run(
+          `INSERT INTO sys_task_reports
+            (completion_id, task_id, execution_id, status, message)
+           VALUES (?, ?, ?, 'FAILED', ?)`,
+          [completionId, data.taskId, executionId, message],
+        );
+      });
+      this.sendTaskReport(data.taskId, executionId);
+    } catch (error) {
+      this.logger.error(
+        `Failed to persist task rejection ${data.taskId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      this.emitTaskReject({ taskId: data.taskId, executionId, message });
     }
   }
 
@@ -355,13 +496,21 @@ export class Connector {
   /**
    * Emit task-done event ke server
    */
-  private emitTaskDone(data: TaskDoneData): void {
+  private emitTaskDone(data: TaskDoneData): boolean {
     if (!this.socket || !this.isConnected) {
       this.logger.warn("Cannot emit task-done: not connected");
-      return;
+      return false;
     }
-    this.socket.send(JSON.stringify({ event: "task-done", data }));
-    this.logger.info(`Emitted task-done for ${data.taskId}: ${data.status}`);
+    try {
+      this.socket.send(JSON.stringify({ event: "task-done", data }));
+      this.logger.info(`Emitted task-done for ${data.taskId}: ${data.status}`);
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Cannot emit task-done: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
   }
 
   private broadcastSocketStatus(): void {
@@ -377,72 +526,26 @@ export class Connector {
    * Hanya task dengan source 'EXTERNAL' yang dikirim ke server
    */
   private listenToEventBus(): void {
-    // Task completed
-    this.eventBus.on<{ taskId: string; source: TaskSource }>(
-      "task:completed",
-      (data) => {
-        if (data && data.source === "EXTERNAL") {
-          this.emitTaskDone({
-            taskId: data.taskId,
-            status: "COMPLETED",
-          });
-          try {
-            this.db.run("UPDATE sys_tasks SET reported = 1 WHERE id = ?", [
-              data.taskId,
-            ]);
-          } catch (err) {
-            this.logger.error(
-              `Error updating reported status: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-        }
-      },
-    );
-
-    // Task failed
-    this.eventBus.on<{ taskId: string; error: string; source: TaskSource }>(
-      "task:failed",
-      (data) => {
-        if (data && data.source === "EXTERNAL") {
-          this.emitTaskDone({
-            taskId: data.taskId,
-            status: "FAILED",
-            message: data.error,
-          });
-          try {
-            this.db.run("UPDATE sys_tasks SET reported = 1 WHERE id = ?", [
-              data.taskId,
-            ]);
-          } catch (err) {
-            this.logger.error(
-              `Error updating reported status: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-        }
-      },
-    );
-
-    // Task timeout (considered as failed)
     this.eventBus.on<{
       taskId: string;
-      moduleInstanceId: string;
-      source: TaskSource;
-    }>("task:timeout", (data) => {
-      if (data && data.source === "EXTERNAL") {
-        this.emitTaskDone({
-          taskId: data.taskId,
-          status: "FAILED",
-          message: "Task timeout",
-        });
-        try {
-          this.db.run("UPDATE sys_tasks SET reported = 1 WHERE id = ?", [
-            data.taskId,
-          ]);
-        } catch (err) {
-          this.logger.error(
-            `Error updating reported status: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+      source: string;
+      executionId: string;
+      completionId?: string;
+    }>("task:completed", (data) => {
+      if (data?.source === "EXTERNAL" && data.completionId) {
+        void this.sendTaskReport(data.taskId, data.executionId);
+      }
+    });
+
+    this.eventBus.on<{
+      taskId: string;
+      error: string;
+      source: string;
+      executionId: string;
+      completionId?: string;
+    }>("task:failed", (data) => {
+      if (data?.source === "EXTERNAL" && data.completionId) {
+        void this.sendTaskReport(data.taskId, data.executionId);
       }
     });
 
@@ -478,16 +581,18 @@ export class Connector {
     );
   }
 
-  private handleConfigRequest(): void {
+  private handleConfigRequest(data?: { requestId?: string }): void {
     if (this.socket && this.isConnected) {
+      const response = sanitizeConfig(
+        this.taskManager.getConfig(),
+        this.taskManager.getModuleSchemas(),
+      );
       this.socket.send(
         JSON.stringify({
           event: "bot:config-response",
           data: {
-            config: this.taskManager.getConfig(),
-            metadata: {
-              modules: this.taskManager.getModuleSchemas(),
-            },
+            requestId: data?.requestId,
+            ...response,
           },
         }),
       );
@@ -495,42 +600,73 @@ export class Connector {
     }
   }
 
-  private async handleConfigUpdate(data: { config: AppConfig }): Promise<void> {
+  private async handleConfigUpdate(data: {
+    requestId?: string;
+    config: AppConfig;
+  }): Promise<void> {
+    const apply = () => this.applyConfigUpdate(data);
+    const operation = this.configUpdateQueue.then(apply, apply);
+    this.configUpdateQueue = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
+  }
+
+  private async applyConfigUpdate(data: {
+    requestId?: string;
+    config: AppConfig;
+  }): Promise<void> {
+    const previousConfig = structuredClone(this.taskManager.getConfig());
     try {
       this.logger.info(
         "Received config-update from server, merging and writing to config.toml...",
       );
 
       const loader = new ConfigLoader();
-      const currentConfig = loader.load();
-
-      // Merge new config with read-only properties
-      const mergedConfig: AppConfig = {
-        ...data.config,
-        app: {
-          ...data.config.app,
-          name: currentConfig.app.name,
-          api_url: currentConfig.app.api_url,
-        },
-        api: {
-          ...currentConfig.api,
-        },
-      };
-
-      // Save config to file
-      loader.save(mergedConfig);
+      const mergedConfig = mergeTransportConfig(
+        data.config,
+        previousConfig,
+        this.taskManager.getModuleSchemas(),
+      );
+      const validatedConfig = loader.validate(mergedConfig);
+      await this.taskManager.updateConfig(validatedConfig);
+      try {
+        loader.save(validatedConfig);
+      } catch (saveError) {
+        await this.taskManager.updateConfig(previousConfig);
+        throw saveError;
+      }
       this.logger.info("config.toml updated successfully");
-
-      // Hot reload TaskManager
-      await this.taskManager.updateConfig(mergedConfig);
-
-      // Reply with new config
-      this.handleConfigRequest();
+      this.sendConfigUpdateResult(data.requestId, "success");
     } catch (err) {
       this.logger.error(
         `Failed to apply config update: ${err instanceof Error ? err.message : String(err)}`,
       );
+      this.sendConfigUpdateResult(
+        data.requestId,
+        "error",
+        err instanceof Error ? err.message : String(err),
+      );
     }
+  }
+
+  private sendConfigUpdateResult(
+    requestId: string | undefined,
+    status: "success" | "error",
+    message?: string,
+  ): void {
+    if (!this.socket || !this.isConnected) return;
+    const response = sanitizeConfig(
+      this.taskManager.getConfig(),
+      this.taskManager.getModuleSchemas(),
+    );
+    this.socket.send(
+      JSON.stringify({
+        event: "bot:config-update-result",
+        data: { requestId, status, message, ...response },
+      }),
+    );
   }
 
   private async handleStandby(standby: boolean): Promise<void> {
@@ -585,15 +721,14 @@ export class Connector {
 
   sendConfigSync(config: AppConfig): void {
     if (this.socket && this.isConnected) {
+      const response = sanitizeConfig(
+        config,
+        this.taskManager.getModuleSchemas(),
+      );
       this.socket.send(
         JSON.stringify({
           event: "bot:config-sync",
-          data: {
-            config,
-            metadata: {
-              modules: this.taskManager.getModuleSchemas(),
-            },
-          },
+          data: response,
         }),
       );
       this.logger.info("Synced local config.toml changes with server");
@@ -657,36 +792,148 @@ export class Connector {
     }
   }
 
-  private async syncOfflineTasks(): Promise<void> {
-    if (!this.isConnected || !this.socket) return;
+  private startReportRetryLoop(): void {
+    this.stopReportRetryLoop();
+    this.reportRetryInterval = setInterval(() => {
+      void this.sendPendingReports();
+    }, 2_000);
+  }
+
+  private stopReportRetryLoop(): void {
+    if (this.reportRetryInterval) {
+      clearInterval(this.reportRetryInterval);
+      this.reportRetryInterval = null;
+    }
+  }
+
+  private async sendPendingReports(): Promise<void> {
+    if (!this.isConnected || !this.socket || this.isSendingReports) return;
+    this.isSendingReports = true;
 
     try {
-      const unreported = this.db.all<{
-        id: string;
-        status: string;
-        error: string | null;
-      }>(
-        `SELECT id, status, error FROM sys_tasks 
-         WHERE source = 'EXTERNAL' AND status IN ('COMPLETED', 'FAILED') AND reported = 0`,
+      const reports = this.db.all<TaskReportRow>(
+        `SELECT * FROM sys_task_reports
+         WHERE state = 'PENDING' AND ack_error IS NULL
+         ORDER BY created_at ASC`,
       );
 
-      for (const task of unreported) {
-        this.emitTaskDone({
-          taskId: task.id,
-          status: task.status as "COMPLETED" | "FAILED",
-          message:
-            task.status === "FAILED" ? (task.error ?? undefined) : undefined,
-        });
-
-        this.db.run("UPDATE sys_tasks SET reported = 1 WHERE id = ?", [
-          task.id,
-        ]);
-        this.logger.info(`Synced offline task report to server: ${task.id}`);
+      for (const report of reports) {
+        const retryDelay = Math.min(
+          60_000,
+          2_000 * 2 ** Math.min(report.attempt_count, 5),
+        );
+        if (report.last_attempt_at) {
+          const lastAttempt = Date.parse(
+            `${report.last_attempt_at.replace(" ", "T")}Z`,
+          );
+          if (
+            Number.isFinite(lastAttempt) &&
+            Date.now() - lastAttempt < retryDelay
+          ) {
+            continue;
+          }
+        }
+        if (!this.sendReport(report)) break;
       }
     } catch (error) {
       this.logger.error(
         `Failed to sync offline tasks: ${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      this.isSendingReports = false;
     }
   }
+
+  private sendTaskReport(
+    taskId: string,
+    executionId: string,
+    includeAcked = false,
+  ): void {
+    const report = this.db.get<TaskReportRow>(
+      `SELECT * FROM sys_task_reports
+       WHERE task_id = ? AND execution_id = ?
+         AND (? = 1 OR state = 'PENDING')`,
+      [taskId, executionId, includeAcked ? 1 : 0],
+    );
+    if (report) this.sendReport(report);
+  }
+
+  private sendReport(report: TaskReportRow): boolean {
+    const sent = this.emitTaskDone({
+      taskId: report.task_id,
+      executionId: report.execution_id,
+      completionId: report.completion_id,
+      status: report.status,
+      message: report.message ?? undefined,
+    });
+    if (sent) {
+      this.db.run(
+        `UPDATE sys_task_reports
+         SET attempt_count = attempt_count + 1, last_attempt_at = datetime('now')
+         WHERE completion_id = ?`,
+        [report.completion_id],
+      );
+    }
+    return sent;
+  }
+
+  private handleTaskDoneAck(data: TaskDoneAckData): void {
+    const report = this.db.get<TaskReportRow>(
+      "SELECT * FROM sys_task_reports WHERE completion_id = ?",
+      [data.completionId],
+    );
+    if (
+      !report ||
+      report.task_id !== data.taskId ||
+      (report.execution_id !== "" && report.execution_id !== data.executionId)
+    ) {
+      this.logger.warn("Ignored unmatched task-done-ack");
+      return;
+    }
+
+    if (data.status !== "success") {
+      if (data.retryable) {
+        this.logger.warn(
+          `Retryable task completion NACK for ${data.taskId}: ${data.message ?? "Unknown error"}`,
+        );
+        return;
+      }
+      this.db.run(
+        "UPDATE sys_task_reports SET ack_error = ? WHERE completion_id = ?",
+        [data.message ?? "Task completion was rejected", data.completionId],
+      );
+      this.logger.error(
+        `Task completion NACK for ${data.taskId}: ${data.message ?? "Unknown error"}`,
+      );
+      return;
+    }
+
+    this.db.transaction(() => {
+      this.db.run(
+        `UPDATE sys_task_reports
+         SET state = 'ACKED', acked_at = datetime('now'), ack_error = NULL
+         WHERE completion_id = ? AND state = 'PENDING'`,
+        [data.completionId],
+      );
+      this.db.run("UPDATE sys_tasks SET reported = 1 WHERE id = ?", [
+        data.taskId,
+      ]);
+    });
+    this.logger.info(
+      `Task completion acknowledged: ${data.taskId} (${data.completionId})`,
+    );
+  }
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableJson).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
 }

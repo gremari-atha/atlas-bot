@@ -2,7 +2,13 @@
  * ConfigLoader - Load and validate TOML configuration
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve } from "node:path";
 import { load as parseToml } from "js-toml";
 import type {
@@ -58,7 +64,7 @@ export class ConfigLoader {
   /**
    * Validate parsed config
    */
-  private validate(parsed: unknown): AppConfig {
+  validate(parsed: unknown): AppConfig {
     if (!parsed || typeof parsed !== "object") {
       throw new Error("Config must be an object");
     }
@@ -264,9 +270,20 @@ export class ConfigLoader {
    * Save configuration to TOML file
    */
   save(config: AppConfig): void {
-    const tomlContent = this.stringifyToml(config);
-    writeFileSync(this.configPath, tomlContent, "utf-8");
-    this.config = config;
+    const validated = this.validate(config);
+    const tomlContent = this.stringifyToml(validated);
+    const temporaryPath = `${this.configPath}.tmp`;
+    try {
+      writeFileSync(temporaryPath, tomlContent, {
+        encoding: "utf-8",
+        mode: 0o600,
+      });
+      renameSync(temporaryPath, this.configPath);
+    } catch (error) {
+      rmSync(temporaryPath, { force: true });
+      throw error;
+    }
+    this.config = validated;
   }
 
   /**

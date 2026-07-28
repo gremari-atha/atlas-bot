@@ -23,6 +23,7 @@ export async function checkProductNames(
   apiBaseUrl: string,
   credentials: AuthCredentials,
   products: ProductLookupItem[],
+  signal?: AbortSignal,
 ): Promise<ProductPlatform[]> {
   const headers = authHeaders(credentials);
   const url = new URL("platform-product/resolve", apiBaseUrl).href;
@@ -34,6 +35,7 @@ export async function checkProductNames(
       platform: "Shopee",
       items: products,
     }),
+    signal,
   });
 
   if (!res.ok) {
@@ -53,6 +55,7 @@ export async function generateAccountTransaction(
   credentials: AuthCredentials,
   orderId: string,
   payload: TransactionAccountPayload,
+  signal?: AbortSignal,
 ): Promise<(AccountUser | FailedAccountUser)[]> {
   const headers = authHeaders(credentials);
   const url = new URL("transaction", apiBaseUrl).href;
@@ -61,6 +64,7 @@ export async function generateAccountTransaction(
     method: "POST",
     headers,
     body: JSON.stringify({ id: `BOT${orderId}`, ...payload }),
+    signal,
   });
 
   if (!res.ok) {
