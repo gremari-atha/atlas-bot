@@ -10,6 +10,9 @@ import {
   getShopeeChatboxTextarea,
 } from "../locators/chatbox.js";
 
+const CHAT_SEND_MAX_ATTEMPTS = 3;
+const CHAT_SEND_CONFIRM_DELAY_MS = 500;
+
 async function safeClick(page: Page, locator: Locator) {
   try {
     await locator.click();
@@ -112,8 +115,28 @@ export async function replyNewChat(
   await sleep(1000);
   const chatInput = getShopeeChatboxTextarea(page);
   for (const msg of messages) {
-    await chatInput.fill(msg);
-    await page.keyboard.press("Enter");
-    await sleep(500);
+    await sendChatMessage(chatInput, msg);
   }
+}
+
+export async function sendChatMessage(
+  chatInput: Locator,
+  message: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  await chatInput.fill(message);
+
+  for (let attempt = 1; attempt <= CHAT_SEND_MAX_ATTEMPTS; attempt++) {
+    signal?.throwIfAborted();
+    // Press on the locator so a transient focus change cannot swallow Enter.
+    await chatInput.press("Enter");
+    await sleep(CHAT_SEND_CONFIRM_DELAY_MS, signal);
+
+    if ((await chatInput.inputValue()) === "") {
+      return;
+    }
+  }
+
+  throw new Error("pesan chat gagal dikonfirmasi terkirim: input belum kosong");
 }

@@ -35,6 +35,7 @@ import {
   ensureShopeeChatboxInAllBuyer,
   getAllNewChat,
   replyNewChat,
+  sendChatMessage,
 } from "./helpers/chatbox.helper.js";
 import {
   addNewOrder,
@@ -497,9 +498,7 @@ export class ShopeeOrderModule extends BaseModule {
 
           for (const msg of messagesToSend) {
             task.signal.throwIfAborted();
-            await chatInput.fill(msg);
-            await page.keyboard.press("Enter");
-            await this.sleep(500, task.signal);
+            await sendChatMessage(chatInput, msg, task.signal);
           }
 
           if (
@@ -598,9 +597,11 @@ export class ShopeeOrderModule extends BaseModule {
         try {
           await page.reload({ waitUntil: "domcontentloaded" });
           const chatInput = await ensureChatOpen(page);
-          await chatInput.fill(this.moduleConfig.message_fallback);
-          await page.keyboard.press("Enter");
-          await this.sleep(500, task.signal);
+          await sendChatMessage(
+            chatInput,
+            this.moduleConfig.message_fallback,
+            task.signal,
+          );
         } catch (fallbackError) {
           this.logger.warn(
             `${orderId}: Failed to send fallback message: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
@@ -647,9 +648,7 @@ export class ShopeeOrderModule extends BaseModule {
       if (messages?.length) {
         for (const msg of messages) {
           task.signal.throwIfAborted();
-          await chatInput.fill(msg);
-          await page.keyboard.press("Enter");
-          await this.sleep(500, task.signal);
+          await sendChatMessage(chatInput, msg, task.signal);
         }
         this.logger.info(
           `Follow-up messages successfully sent for order ${orderId}`,
