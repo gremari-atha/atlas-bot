@@ -2,7 +2,7 @@
  * Volve Capital Bot - Main Entry Point
  */
 
-import { watch } from "node:fs";
+import { watch, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AuthCredentials } from "./core/auth.js";
 import { ConfigLoader } from "./core/ConfigLoader.js";
@@ -25,6 +25,8 @@ class Application {
   private taskManager!: TaskManager;
   private connector!: Connector;
   private authCredentials!: AuthCredentials;
+  private heartbeatInterval: NodeJS.Timeout | null = null;
+  private shuttingDown = false;
 
   async start(): Promise<void> {
     try {
@@ -127,6 +129,7 @@ class Application {
       // 10. Start task processing. Dispatches received during authentication
       // remain PENDING until this point.
       await this.taskManager.start();
+      this.startHeartbeat();
 
       this.logger.info(`${this.config.app.name} started successfully!`);
       this.logger.info(
@@ -189,7 +192,6 @@ class Application {
         moduleConfig.name,
         instance,
         moduleConfig.module,
-        moduleConfig.loop_interval,
       );
       this.logger.info(
         `Module loaded: ${moduleConfig.name} (${moduleConfig.module})`,
@@ -199,12 +201,18 @@ class Application {
 
   private setupShutdownHandlers(): void {
     const shutdown = async (signal: string) => {
+      if (this.shuttingDown) return;
+      this.shuttingDown = true;
       this.logger.info(`Received ${signal}, shutting down...`);
 
       try {
-        // Stop components in reverse order
-        this.connector.disconnect();
+        if (this.heartbeatInterval) {
+          clearInterval(this.heartbeatInterval);
+          this.heartbeatInterval = null;
+        }
+        // Keep the socket available while active tasks drain.
         await this.taskManager.stop();
+        this.connector.disconnect();
         this.logger.info("Shutdown complete");
         await this.logger.close();
         this.db.close();
@@ -218,6 +226,15 @@ class Application {
 
     process.on("SIGINT", () => shutdown("SIGINT"));
     process.on("SIGTERM", () => shutdown("SIGTERM"));
+  }
+
+  private startHeartbeat(): void {
+    const heartbeatPath = "/tmp/atlas-bot-heartbeat";
+    const writeHeartbeat = () => {
+      writeFileSync(heartbeatPath, String(Date.now()));
+    };
+    writeHeartbeat();
+    this.heartbeatInterval = setInterval(writeHeartbeat, 10_000);
   }
 }
 

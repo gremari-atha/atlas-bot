@@ -216,3 +216,34 @@ export function isFollowUpEnqueued(
   );
   return row !== undefined;
 }
+
+export function getFollowUpCheckpoint(
+  db: Database,
+  instanceId: string,
+  orderId: string,
+): number {
+  return (
+    db.get<{ next_message_index: number }>(
+      `SELECT next_message_index FROM shopee_follow_up_checkpoint
+       WHERE module_instance_id = ? AND orderId = ?`,
+      [instanceId, orderId],
+    )?.next_message_index ?? 0
+  );
+}
+
+export function saveFollowUpCheckpoint(
+  db: Database,
+  instanceId: string,
+  orderId: string,
+  nextMessageIndex: number,
+): void {
+  db.run(
+    `INSERT INTO shopee_follow_up_checkpoint
+      (module_instance_id, orderId, next_message_index, updatedAt)
+     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(module_instance_id, orderId)
+     DO UPDATE SET next_message_index = excluded.next_message_index,
+                   updatedAt = CURRENT_TIMESTAMP`,
+    [instanceId, orderId, nextMessageIndex],
+  );
+}

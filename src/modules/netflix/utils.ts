@@ -2,10 +2,12 @@
  * Netflix Reset Password Utils
  */
 
+import { createHash } from "node:crypto";
+
 /**
- * Sanitize email by replacing @ and . with _
- * Used for creating consistent browser context names and event names
+ * Create a filesystem-safe, collision-resistant session key without exposing
+ * the account email in paths or metrics.
  */
 export function sanitizeEmail(email: string): string {
-  return email.toLowerCase().replace(/[.@]/g, "_");
+  return createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
 }

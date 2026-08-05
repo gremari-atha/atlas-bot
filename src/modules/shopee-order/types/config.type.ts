@@ -9,4 +9,5 @@ export interface ShopeeOrderConfig {
   follow_up?: boolean;
   follow_up_messages?: string[];
   follow_up_interval_days?: number;
+  loop_intervals?: Record<string, number>;
 }

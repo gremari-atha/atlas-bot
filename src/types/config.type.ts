@@ -13,9 +13,11 @@ export interface AppConfig {
     max_concurrent_tasks: number;
     task_timeout_ms: number;
     headless?: boolean;
-    default_loop_interval?: number; // default interval untuk loop modules (ms)
     api_url: string; // Base URL untuk API (contoh: https://api.volve-capital.com)
     browser_recycle_interval_minutes?: number; // interval untuk global browser recycle (menit), default 60
+    vacuum_enabled?: boolean;
+    vacuum_time?: string;
+    vacuum_timezone?: string;
     circuit_breaker_threshold?: number; // threshold kegagalan sirkuit, default 5
     circuit_breaker_reset_ms?: number; // waktu reset sirkuit (ms), default 30 menit
   };
@@ -32,7 +34,7 @@ export interface AppConfig {
 export interface ModuleConfig {
   module: string; // nama module yang tersedia di app
   name: string; // instance id (unique)
-  loop_interval?: number; // interval untuk loop iteration (ms), default dari app config
+  loop_intervals?: Record<string, number>;
   enabled?: boolean; // toggle on/off module tanpa menghapus konfigurasi
   [key: string]: unknown; // module-specific config
 }

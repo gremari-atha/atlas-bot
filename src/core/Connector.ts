@@ -317,6 +317,9 @@ export class Connector {
       const result = this.taskManager.getModuleInstanceByModuleName(
         data.module,
       );
+      const configuredInstanceId =
+        this.taskManager.resolveModuleInstanceId(data.module) ??
+        result?.instanceId;
       if (existing) {
         if ((existing.execution_id ?? "") !== executionId) {
           this.emitTaskReject({
@@ -335,10 +338,24 @@ export class Connector {
         const persistedRejectionMatches =
           existing.module_instance_id ===
           `__rejected__:${data.module ?? "unknown"}`;
+        const reloadTargetName = existing.module_instance_id.startsWith(
+          "__reload__:",
+        )
+          ? existing.module_instance_id.slice("__reload__:".length)
+          : null;
+        const reloadDispatchMatches = reloadTargetName
+          ? this.taskManager
+              .getConfig()
+              .modules.some(
+                ({ module, name }) =>
+                  module === data.module && name === reloadTargetName,
+              )
+          : false;
         const moduleMatches = configuredModule
           ? configuredModule.module === data.module
           : persistedRejectionMatches ||
-            result?.instanceId === existing.module_instance_id;
+            reloadDispatchMatches ||
+            configuredInstanceId === existing.module_instance_id;
         const incomingPayload = stableJson(data.payload ?? {});
         let storedPayload: string;
         try {
@@ -367,13 +384,13 @@ export class Connector {
         return;
       }
 
-      if (!result) {
+      if (!configuredInstanceId) {
         this.logger.error(`Module not found: ${data.module}`);
         this.persistDispatchRejection(data, `Module not found: ${data.module}`);
         return;
       }
 
-      const { instanceId } = result;
+      const instanceId = configuredInstanceId;
 
       // Enqueue task with server's taskId and EXTERNAL source
       const taskInput: TaskInput = {
@@ -706,16 +723,16 @@ export class Connector {
 
       await new Promise((r) => setTimeout(r, 1000));
 
+      await this.taskManager.prepareRestart();
       this.disconnect();
-      await this.taskManager.stop();
-      await this.db.close();
-
-      this.logger.warn("Exiting process for PM2 to restart...");
-      process.exit(0);
+      this.db.close();
     } catch (err) {
       this.logger.error(
         `Failed to restart bot: ${err instanceof Error ? err.message : String(err)}`,
       );
+    } finally {
+      this.logger.warn("Exiting process for Docker to restart container...");
+      process.exit(0);
     }
   }
 

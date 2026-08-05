@@ -44,18 +44,14 @@ RUN apt-get update && apt-get install -y \
 # Pre-create X11 socket directory with correct permissions so Xvfb can run as non-root
 RUN mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 
-# Install PM2 globally
-RUN npm install -g pm2
-
-# Install Google Chrome and its OS dependencies using Playwright CLI
-# Note: Playwright requires root privileges to install apt-get packages.
-RUN npx playwright install --with-deps chrome
-
 # Copy build artifacts and production modules from builder stage
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY start.sh ./start.sh
+
+# Install the Chrome version matching the application's locked Playwright CLI.
+RUN ./node_modules/.bin/playwright install --with-deps chrome
 
 # Create necessary runtime directories and set ownership to 'node' non-root user
 RUN mkdir -p /app/storage /app/logs /app/session_data && \
@@ -63,6 +59,9 @@ RUN mkdir -p /app/storage /app/logs /app/session_data && \
 
 # Switch to non-root user
 USER node
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD node -e "const fs=require('fs');const age=Date.now()-Number(fs.readFileSync('/tmp/atlas-bot-heartbeat','utf8'));if(!Number.isFinite(age)||age>60000)process.exit(1)"
 
 # Run startup script
 CMD ["./start.sh"]

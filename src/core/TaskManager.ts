@@ -7,14 +7,19 @@ import { getModuleFactory, moduleSchemas } from "../modules/index.js";
 import type { AppConfig } from "../types/config.type.js";
 import type { TaskRow } from "../types/database.type.js";
 import { TaskAbortedError } from "../types/errors.js";
-import type { ModuleSchema } from "../types/module.type.js";
+import type {
+  ModuleLoopDefinition,
+  ModuleSchema,
+} from "../types/module.type.js";
 import type { Task, TaskInput, TaskSource } from "../types/task.type.js";
 import {
   closeGlobalBrowser,
+  configureBrowserLaunchOptions,
+  getBrowserManagerStatus,
+  isBrowserDisconnectError,
   onBrowserDisconnect,
   onBrowserReady,
   recycleGlobalBrowser,
-  waitForBrowserReady,
 } from "../utils/browser.js";
 import { getAbortReason } from "../utils/time.js";
 import type { AuthCredentials } from "./auth.js";
@@ -25,8 +30,36 @@ import type { Logger } from "./Logger.js";
 
 interface RegisteredModule {
   instance: BaseModule;
-  moduleName: string; // Nama module (e.g., 'ShopeeOrderModule')
-  loopInterval?: number; // milliseconds delay setelah loop selesai
+  moduleName: string;
+}
+
+type LifecycleState =
+  | "STARTING"
+  | "ACTIVE"
+  | "PAUSING"
+  | "STANDBY"
+  | "MAINTENANCE"
+  | "RECYCLING"
+  | "RELOADING"
+  | "RESTARTING"
+  | "STOPPING";
+
+type LoopState = "scheduled" | "running" | "paused" | "stopped";
+
+interface RegisteredLoop {
+  id: string;
+  moduleInstanceId: string;
+  name: string;
+  intervalMs: number;
+  definition: ModuleLoopDefinition;
+  state: LoopState;
+  timeout: NodeJS.Timeout | null;
+  execution: Promise<void> | null;
+  controller: AbortController | null;
+  lastStartedAt?: string;
+  lastCompletedAt?: string;
+  lastDurationMs?: number;
+  errorCount: number;
 }
 
 interface ActiveTask {
@@ -47,26 +80,27 @@ export class TaskManager {
   private isRunning: boolean = false;
   private processInterval: NodeJS.Timeout | null = null;
 
-  // Loop management state
-  private loopTimeouts: Map<string, NodeJS.Timeout> = new Map();
-  private loopRunning: Map<string, string> = new Map();
-  private loopExecutions: Map<string, Promise<void>> = new Map();
+  private loops: Map<string, RegisteredLoop> = new Map();
 
   // Circuit breaker state
   private errorCounts: Map<string, number> = new Map();
   private circuitBrokenUntil: Map<string, number> = new Map();
-
-  // Browser availability state
-  private isBrowserAvailable: boolean = true;
+  private circuitHalfOpen: Set<string> = new Set();
+  private circuitProbeTasks: Map<string, string> = new Map();
 
   // Browser recycle scheduler state
   private recycleIntervalId: NodeJS.Timeout | null = null;
-  private isRecycling: boolean = false;
+  private vacuumIntervalId: NodeJS.Timeout | null = null;
+  private vacuumRetryUntil = 0;
+  private lastVacuumDate: string | null = null;
+  private removeBrowserDisconnectListener: (() => void) | null = null;
+  private removeBrowserReadyListener: (() => void) | null = null;
 
-  // Standby & Reload state
-  private isStandby = false;
-  private isReloading = false;
+  private lifecycleState: LifecycleState = "STARTING";
+  private maintenanceType: "VACUUM" | "RECYCLE" | null = null;
+  private maintenanceStartedAt: string | null = null;
   private lifecycleQueue: Promise<void> = Promise.resolve();
+  private reloadTargetConfig: AppConfig | null = null;
   private authCredentials!: AuthCredentials;
   private apiBaseUrl!: string;
   private configUpdateQueue: Promise<void> = Promise.resolve();
@@ -94,9 +128,9 @@ export class TaskManager {
     instanceId: string,
     instance: BaseModule,
     moduleName: string,
-    loopInterval?: number,
   ): void {
-    this.modules.set(instanceId, { instance, moduleName, loopInterval });
+    this.modules.set(instanceId, { instance, moduleName });
+    this.registerModuleLoops(instanceId, instance);
     this.logger.info(`Module registered: ${instanceId} (${moduleName})`);
   }
 
@@ -104,6 +138,7 @@ export class TaskManager {
    * Unregister a module instance
    */
   unregisterModule(instanceId: string): void {
+    this.unregisterModuleLoops(instanceId);
     this.modules.delete(instanceId);
     this.logger.info(`Module unregistered: ${instanceId}`);
   }
@@ -131,6 +166,19 @@ export class TaskManager {
       }
     }
     return undefined;
+  }
+
+  resolveModuleInstanceId(moduleName: string): string | undefined {
+    if (this.lifecycleState === "RELOADING") {
+      const targets =
+        this.reloadTargetConfig?.modules.filter(
+          ({ module, enabled }) => module === moduleName && enabled !== false,
+        ) ?? [];
+      return targets.length > 0 ? `__reload__:${targets[0].name}` : undefined;
+    }
+    return this.config.modules.find(
+      ({ module, enabled }) => module === moduleName && enabled !== false,
+    )?.name;
   }
 
   /**
@@ -171,6 +219,7 @@ export class TaskManager {
    */
   async start(): Promise<void> {
     this.isRunning = true;
+    this.lifecycleState = "ACTIVE";
     this.logger.info("TaskManager starting...");
 
     // Reset any RUNNING tasks to PENDING (from previous crash)
@@ -180,12 +229,7 @@ export class TaskManager {
        WHERE status = 'RUNNING'`,
     );
 
-    // Start loop modules
-    for (const [instanceId, module] of this.modules) {
-      if (module.instance.executeLoop) {
-        this.startLoopModule(instanceId, module);
-      }
-    }
+    this.resumeLoops();
 
     // Start task processing loop
     this.processInterval = setInterval(() => {
@@ -197,93 +241,210 @@ export class TaskManager {
     }, 1000);
 
     // Subscribe to browser events
-    onBrowserDisconnect(() => this.handleBrowserDisconnect());
-    onBrowserReady(() => this.handleBrowserReady());
+    this.subscribeBrowserEvents();
 
     // Start browser recycle scheduler
     this.startBrowserRecycleScheduler();
+    this.startVacuumScheduler();
 
     this.logger.info("TaskManager started");
   }
 
-  /**
-   * Start loop for a module with sequential execution
-   * Next loop iteration starts only after current one completes
-   */
-  private startLoopModule(instanceId: string, module: RegisteredModule): void {
-    if (!module.instance.executeLoop) return;
-
-    // Stop existing loop if any to prevent duplicates
-    if (this.loopRunning.has(instanceId)) {
-      this.stopLoopModule(instanceId);
+  private validateModuleLoops(instanceId: string, instance: BaseModule): void {
+    const overrides = instance.config.loop_intervals ?? {};
+    const definitions = instance.getLoopDefinitions();
+    const knownNames = new Set(definitions.map(({ name }) => name));
+    for (const name of Object.keys(overrides)) {
+      if (!knownNames.has(name)) {
+        throw new Error(
+          `Unknown loop '${name}' for module instance '${instanceId}'`,
+        );
+      }
     }
 
-    const interval =
-      module.loopInterval ?? this.config.app.default_loop_interval ?? 10000;
-
-    // Generate a unique token for this loop instance
-    const loopToken = Math.random().toString(36).substring(2);
-    this.loopRunning.set(instanceId, loopToken);
-
-    const runLoop = async () => {
-      // Check if this specific loop token is still the active one
-      if (!this.isRunning || this.loopRunning.get(instanceId) !== loopToken) {
-        this.loopTimeouts.delete(instanceId);
-        return;
-      }
-
-      // Wait for browser if not available
-      if (!this.isBrowserAvailable) {
-        this.logger.debug(`Loop ${instanceId} waiting for browser...`);
-        await waitForBrowserReady();
-        if (!this.isRunning || this.loopRunning.get(instanceId) !== loopToken) {
-          return;
-        }
-        this.logger.debug(`Loop ${instanceId} browser ready, continuing`);
-      }
-
-      const execution = module.instance.executeLoop?.() ?? Promise.resolve();
-      this.loopExecutions.set(instanceId, execution);
-      try {
-        await execution;
-      } catch (err) {
-        this.logger.error(
-          `Loop error (${instanceId}): ${err instanceof Error ? err.message : "Unknown error"}`,
+    const seenNames = new Set<string>();
+    for (const definition of definitions) {
+      if (!definition.name || seenNames.has(definition.name)) {
+        throw new Error(
+          `Duplicate or empty loop name '${definition.name}' for module instance '${instanceId}'`,
         );
-        // Loop tetap berlanjut meski ada error
-      } finally {
-        if (this.loopExecutions.get(instanceId) === execution) {
-          this.loopExecutions.delete(instanceId);
-        }
       }
-
-      // Schedule next loop only if this token is still the active one
-      if (this.isRunning && this.loopRunning.get(instanceId) === loopToken) {
-        const timeoutId = setTimeout(runLoop, interval);
-        this.loopTimeouts.set(instanceId, timeoutId);
+      if (
+        !Number.isInteger(definition.defaultIntervalMs) ||
+        definition.defaultIntervalMs < 100 ||
+        definition.defaultIntervalMs > 86_400_000
+      ) {
+        throw new Error(
+          `Invalid default interval for loop '${definition.name}' on '${instanceId}'`,
+        );
       }
-    };
-
-    // Mulai loop pertama
-    runLoop();
-    this.logger.info(`Loop started: ${instanceId} (interval: ${interval}ms)`);
+      seenNames.add(definition.name);
+    }
   }
 
-  /**
-   * Stop loop for a specific module
-   */
-  private stopLoopModule(instanceId: string): void {
-    // Mark loop sebagai tidak aktif by deleting the token
-    this.loopRunning.delete(instanceId);
+  private registerModuleLoops(instanceId: string, instance: BaseModule): void {
+    this.validateModuleLoops(instanceId, instance);
+    const overrides = instance.config.loop_intervals ?? {};
+    const definitions = instance.getLoopDefinitions();
 
-    // Clear pending timeout jika ada
-    const timeout = this.loopTimeouts.get(instanceId);
-    if (timeout) {
-      clearTimeout(timeout);
-      this.loopTimeouts.delete(instanceId);
+    for (const definition of definitions) {
+      if (definition.enabled === false) continue;
+      const intervalMs =
+        overrides[definition.name] ?? definition.defaultIntervalMs;
+      const id = `${instanceId}:${definition.name}`;
+      this.loops.set(id, {
+        id,
+        moduleInstanceId: instanceId,
+        name: definition.name,
+        intervalMs,
+        definition,
+        state: "paused",
+        timeout: null,
+        execution: null,
+        controller: null,
+        errorCount: 0,
+      });
+    }
+  }
+
+  private unregisterModuleLoops(instanceId: string): void {
+    for (const [id, loop] of this.loops) {
+      if (loop.moduleInstanceId !== instanceId) continue;
+      if (loop.timeout) clearTimeout(loop.timeout);
+      loop.state = "stopped";
+      loop.controller?.abort(new TaskAbortedError("Module unregistered"));
+      this.loops.delete(id);
+    }
+  }
+
+  private scheduleLoop(loop: RegisteredLoop, delayMs = 0): void {
+    if (!this.isRunning || this.lifecycleState !== "ACTIVE") return;
+    if (loop.state === "stopped") return;
+    if (loop.timeout || loop.execution) return;
+    loop.state = "scheduled";
+    loop.timeout = setTimeout(() => {
+      loop.timeout = null;
+      void this.runLoop(loop);
+    }, delayMs);
+  }
+
+  private async runLoop(loop: RegisteredLoop): Promise<void> {
+    if (!this.isRunning || this.lifecycleState !== "ACTIVE") {
+      loop.state = "paused";
+      return;
     }
 
-    this.logger.info(`Loop stopped: ${instanceId}`);
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    loop.controller = controller;
+    loop.state = "running";
+    loop.lastStartedAt = new Date(startedAt).toISOString();
+    const execution = Promise.resolve().then(() =>
+      loop.definition.execute(controller.signal),
+    );
+    loop.execution = execution;
+    try {
+      await execution;
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        loop.errorCount++;
+        this.logger.error(
+          `Loop error (${loop.id}): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } finally {
+      if (loop.execution === execution) loop.execution = null;
+      if (loop.controller === controller) loop.controller = null;
+      loop.lastCompletedAt = new Date().toISOString();
+      loop.lastDurationMs = Date.now() - startedAt;
+      if (
+        this.isLoopRegistered(loop) &&
+        this.isRunning &&
+        this.lifecycleState === "ACTIVE"
+      ) {
+        this.scheduleLoop(loop, loop.intervalMs);
+      } else if (this.isLoopRegistered(loop)) {
+        loop.state = "paused";
+      }
+    }
+  }
+
+  private isLoopRegistered(loop: RegisteredLoop): boolean {
+    return this.loops.get(loop.id) === loop && loop.state !== "stopped";
+  }
+
+  private pauseLoops(): void {
+    for (const loop of this.loops.values()) {
+      if (loop.timeout) {
+        clearTimeout(loop.timeout);
+        loop.timeout = null;
+      }
+      if (!loop.execution && loop.state !== "stopped") loop.state = "paused";
+    }
+  }
+
+  private resumeLoops(): void {
+    if (!this.isRunning || this.lifecycleState !== "ACTIVE") return;
+    for (const loop of this.loops.values()) {
+      if (loop.state === "paused") this.scheduleLoop(loop);
+    }
+  }
+
+  private async quiesceActiveWork(label: string): Promise<void> {
+    this.pauseLoops();
+
+    const runningLoops = Array.from(this.loops.values()).filter(
+      (loop) => loop.execution,
+    );
+    const activeTasks = Array.from(this.runningTasks.values());
+    const timeoutMs = this.config.app.task_timeout_ms;
+    const [loopsCompleted, tasksCompleted] = await Promise.all([
+      this.waitForOperations(
+        runningLoops.map((loop) => loop.execution as Promise<void>),
+        timeoutMs,
+      ),
+      this.waitForOperations(
+        activeTasks.map(({ settlement }) => settlement),
+        timeoutMs,
+      ),
+    ]);
+
+    let loopDrain: Promise<boolean> = Promise.resolve(true);
+    if (!loopsCompleted) {
+      this.logger.warn(
+        `${label} loop drain timed out; aborting active loop iterations`,
+      );
+      for (const loop of runningLoops) {
+        loop.controller?.abort(
+          new TaskAbortedError(`${label} loop drain timeout`),
+        );
+      }
+      loopDrain = this.drainWithTimeout(
+        `${label.toLowerCase()} loops`,
+        runningLoops.map((loop) => loop.execution as Promise<void>),
+      );
+    }
+
+    let taskDrain: Promise<boolean> = Promise.resolve(true);
+    if (!tasksCompleted) {
+      this.logger.warn(`${label} task drain timed out; aborting active tasks`);
+      taskDrain = this.abortAndDrainTasks(`${label} task timeout`);
+    }
+
+    const [loopsSettled, tasksSettled] = await Promise.all([
+      loopDrain,
+      taskDrain,
+    ]);
+
+    if (!loopsSettled || !tasksSettled) {
+      const unsettled = [
+        !loopsSettled ? "loops" : null,
+        !tasksSettled ? "tasks" : null,
+      ].filter(Boolean);
+      throw new Error(
+        `${label} cancelled: active ${unsettled.join(" and ")} did not settle after abort`,
+      );
+    }
   }
 
   /**
@@ -294,9 +455,15 @@ export class TaskManager {
   async requestModuleStop(instanceId: string, reason: string): Promise<void> {
     this.logger.warn(`Module ${instanceId} requested stop: ${reason}`);
 
-    // 1. Stop loop
-    if (this.loopRunning.has(instanceId)) {
-      this.stopLoopModule(instanceId);
+    // 1. Stop named loops for this module.
+    for (const loop of this.loops.values()) {
+      if (loop.moduleInstanceId !== instanceId) continue;
+      if (loop.timeout) {
+        clearTimeout(loop.timeout);
+        loop.timeout = null;
+      }
+      loop.controller?.abort(new TaskAbortedError(`Module stopped: ${reason}`));
+      loop.state = "stopped";
     }
 
     // 2. Fail all pending tasks for this module
@@ -333,17 +500,29 @@ export class TaskManager {
    * Stop the task manager
    */
   async stop(): Promise<void> {
-    return this.enqueueLifecycle(() => this.performStop());
+    return this.enqueueLifecycle(() => this.performShutdown("STOPPING"));
   }
 
-  private async performStop(): Promise<void> {
+  async prepareRestart(): Promise<void> {
+    return this.enqueueLifecycle(() => this.performShutdown("RESTARTING"));
+  }
+
+  private async performShutdown(
+    state: "STOPPING" | "RESTARTING",
+  ): Promise<void> {
+    if (this.lifecycleState === "STOPPING") return;
+    this.lifecycleState = state;
     this.isRunning = false;
-    this.logger.info("TaskManager stopping...");
+    this.logger.info(`TaskManager entering ${state}...`);
 
     // Stop browser recycle scheduler
     if (this.recycleIntervalId) {
       clearInterval(this.recycleIntervalId);
       this.recycleIntervalId = null;
+    }
+    if (this.vacuumIntervalId) {
+      clearInterval(this.vacuumIntervalId);
+      this.vacuumIntervalId = null;
     }
 
     // Stop processing interval
@@ -352,15 +531,13 @@ export class TaskManager {
       this.processInterval = null;
     }
 
-    // Stop all loop modules
-    for (const instanceId of this.loopRunning.keys()) {
-      this.stopLoopModule(instanceId);
+    try {
+      await this.quiesceActiveWork(`Task manager ${state.toLowerCase()}`);
+    } catch (error) {
+      this.logger.error(
+        `TaskManager ${state.toLowerCase()} drain failed; continuing cleanup: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-
-    await Promise.all([
-      this.drainLoopExecutions(),
-      this.abortAndDrainTasks("Task manager stopped"),
-    ]);
 
     // Stop all modules
     for (const [instanceId, { instance }] of this.modules) {
@@ -378,23 +555,20 @@ export class TaskManager {
     await closeGlobalBrowser();
     this.logger.info("Global browser closed");
 
-    this.logger.info("TaskManager stopped");
+    this.removeBrowserDisconnectListener?.();
+    this.removeBrowserReadyListener?.();
+    this.removeBrowserDisconnectListener = null;
+    this.removeBrowserReadyListener = null;
+
+    this.logger.info(`TaskManager ${state.toLowerCase()} completed`);
   }
 
   /**
    * Process pending tasks from queue
    */
   private async processTasks(): Promise<void> {
-    if (!this.isRunning) return;
-
-    if (this.isStandby || this.isReloading) {
-      return;
-    }
-
-    // Pause task processing during browser recycle
-    if (this.isRecycling) {
-      return;
-    }
+    if (!this.isRunning || this.lifecycleState !== "ACTIVE") return;
+    this.resolveReloadTasks();
 
     // Check concurrency limit
     if (this.runningTasks.size >= this.config.app.max_concurrent_tasks) {
@@ -407,21 +581,16 @@ export class TaskManager {
     const pendingRows = this.db.all<TaskRow>(
       `SELECT * FROM sys_tasks 
        WHERE status = 'PENDING' 
-         AND datetime(execute_at) <= datetime('now')
+          AND datetime(execute_at) <= datetime('now')
        ORDER BY execute_at ASC 
        LIMIT ?`,
-      [availableSlots],
+      [Math.max(availableSlots * 10, 50)],
     );
 
+    let dispatched = 0;
     for (const row of pendingRows) {
-      // Check circuit breaker
-      if (this.isCircuitBroken(row.module_instance_id)) {
-        this.logger.debug(
-          `Circuit broken for ${row.module_instance_id}, skipping task ${row.id}`,
-        );
-        continue;
-      }
-
+      if (!this.isRunning || this.lifecycleState !== "ACTIVE") break;
+      if (dispatched >= availableSlots) break;
       // Check if module exists
       const module = this.getModule(row.module_instance_id);
       if (!module) {
@@ -437,8 +606,44 @@ export class TaskManager {
         continue;
       }
 
+      // Assign a half-open probe only after confirming the module exists.
+      if (!this.canDispatchThroughCircuit(row.module_instance_id, row.id)) {
+        this.logger.debug(
+          `Circuit broken for ${row.module_instance_id}, skipping task ${row.id}`,
+        );
+        continue;
+      }
+
       // Execute task
       this.executeTask(row, module);
+      dispatched++;
+    }
+  }
+
+  private resolveReloadTasks(): void {
+    const reloadTasks = this.db.all<TaskRow>(
+      `SELECT * FROM sys_tasks
+       WHERE status = 'PENDING' AND module_instance_id LIKE '__reload__:%'`,
+    );
+    for (const row of reloadTasks) {
+      const instanceId = row.module_instance_id.slice("__reload__:".length);
+      const configured = this.config.modules.some(
+        ({ name, enabled }) => name === instanceId && enabled !== false,
+      );
+      if (!configured) {
+        this.markTaskFailed(
+          row.id,
+          `Reload target module is unavailable: ${instanceId}`,
+          row.source as TaskSource,
+          "PENDING",
+        );
+        continue;
+      }
+      this.db.run(
+        `UPDATE sys_tasks SET module_instance_id = ?
+         WHERE id = ? AND status = 'PENDING' AND module_instance_id = ?`,
+        [instanceId, row.id, row.module_instance_id],
+      );
     }
   }
 
@@ -512,14 +717,14 @@ export class TaskManager {
     try {
       await this.doExecuteTask(task, module);
       if (this.markTaskCompleted(task.id, task.source)) {
-        this.resetErrorCount(task.moduleInstanceId);
+        this.recordCircuitSuccess(task.moduleInstanceId, task.id);
       }
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : "Unknown error";
 
       if (
         !task.signal.aborted &&
-        this.isBrowserDisconnectError(errorMessage) &&
+        isBrowserDisconnectError(errorMessage) &&
         task.retryCount < task.maxRetries
       ) {
         this.logger.warn(
@@ -528,11 +733,11 @@ export class TaskManager {
         this.markTaskForRetry(task.id);
       } else {
         const failMessage =
-          !task.signal.aborted && this.isBrowserDisconnectError(errorMessage)
+          !task.signal.aborted && isBrowserDisconnectError(errorMessage)
             ? `${errorMessage} (Max retries reached: ${task.maxRetries})`
             : errorMessage;
         if (this.markTaskFailed(task.id, failMessage, task.source)) {
-          this.incrementErrorCount(task.moduleInstanceId);
+          this.incrementErrorCount(task.moduleInstanceId, task.id);
         }
       }
     } finally {
@@ -568,7 +773,7 @@ export class TaskManager {
     active.timeout = null;
 
     if (!failed) return;
-    this.incrementErrorCount(task.moduleInstanceId);
+    this.incrementErrorCount(task.moduleInstanceId, task.id);
 
     this.eventBus.emit("task:timeout", {
       taskId,
@@ -613,6 +818,7 @@ export class TaskManager {
     );
     if (!completion) return false;
 
+    this.reopenCircuitForTerminalProbe(taskId);
     this.logger.error(`Task failed: ${taskId} - ${error}`);
     this.eventBus.emit("task:failed", {
       taskId,
@@ -661,7 +867,7 @@ export class TaskManager {
   private async abortAndDrainTasks(
     reason: string,
     moduleInstanceId?: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const activeTasks = Array.from(this.runningTasks.values()).filter(
       ({ task }) =>
         !moduleInstanceId || task.moduleInstanceId === moduleInstanceId,
@@ -674,24 +880,23 @@ export class TaskManager {
       }
     }
 
-    await this.drainWithTimeout(
+    const settled = await this.drainWithTimeout(
       "active tasks",
       activeTasks.map(({ settlement }) => settlement),
     );
-  }
-
-  private async drainLoopExecutions(instanceId?: string): Promise<void> {
-    const executions = Array.from(this.loopExecutions.entries())
-      .filter(([id]) => !instanceId || id === instanceId)
-      .map(([, execution]) => execution);
-    await this.drainWithTimeout("module loops", executions);
+    return (
+      settled &&
+      activeTasks.every(
+        (active) => this.runningTasks.get(active.task.id) !== active,
+      )
+    );
   }
 
   private async drainWithTimeout(
     label: string,
     operations: Promise<unknown>[],
-  ): Promise<void> {
-    if (operations.length === 0) return;
+  ): Promise<boolean> {
+    if (operations.length === 0) return true;
 
     let timedOut = false;
     let timeoutId: NodeJS.Timeout | undefined;
@@ -710,6 +915,24 @@ export class TaskManager {
         `Timed out waiting for ${label}; continuing lifecycle cleanup`,
       );
     }
+    return !timedOut;
+  }
+
+  private async waitForOperations(
+    operations: Promise<unknown>[],
+    timeoutMs: number,
+  ): Promise<boolean> {
+    if (operations.length === 0) return true;
+
+    let timeoutId: NodeJS.Timeout | undefined;
+    const completed = await Promise.race([
+      Promise.allSettled(operations).then(() => true),
+      new Promise<false>((resolve) => {
+        timeoutId = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+    if (timeoutId) clearTimeout(timeoutId);
+    return completed;
   }
 
   getTaskSignal(taskId: string): AbortSignal | undefined {
@@ -720,7 +943,11 @@ export class TaskManager {
   // Circuit Breaker
   // ==========================================================================
 
-  private incrementErrorCount(moduleInstanceId: string): void {
+  private incrementErrorCount(moduleInstanceId: string, taskId?: string): void {
+    if (taskId && this.circuitProbeTasks.get(moduleInstanceId) === taskId) {
+      this.circuitProbeTasks.delete(moduleInstanceId);
+      this.circuitHalfOpen.delete(moduleInstanceId);
+    }
     const count = (this.errorCounts.get(moduleInstanceId) || 0) + 1;
     this.errorCounts.set(moduleInstanceId, count);
 
@@ -739,20 +966,58 @@ export class TaskManager {
   private resetErrorCount(moduleInstanceId: string): void {
     this.errorCounts.delete(moduleInstanceId);
     this.circuitBrokenUntil.delete(moduleInstanceId);
+    this.circuitHalfOpen.delete(moduleInstanceId);
+    this.circuitProbeTasks.delete(moduleInstanceId);
   }
 
-  private isCircuitBroken(moduleInstanceId: string): boolean {
+  private canDispatchThroughCircuit(
+    moduleInstanceId: string,
+    taskId: string,
+  ): boolean {
     const resetTime = this.circuitBrokenUntil.get(moduleInstanceId);
-    if (!resetTime) return false;
+    if (!resetTime) return true;
 
-    if (Date.now() >= resetTime) {
-      // Reset circuit breaker
-      this.resetErrorCount(moduleInstanceId);
-      this.logger.info(`Circuit breaker reset for ${moduleInstanceId}`);
-      return false;
+    if (Date.now() < resetTime) return false;
+
+    if (!this.circuitHalfOpen.has(moduleInstanceId)) {
+      this.circuitHalfOpen.add(moduleInstanceId);
+      this.circuitProbeTasks.set(moduleInstanceId, taskId);
+      this.logger.info(
+        `Circuit breaker half-open for ${moduleInstanceId}; probing with task ${taskId}`,
+      );
+      return true;
     }
 
-    return true;
+    return this.circuitProbeTasks.get(moduleInstanceId) === taskId;
+  }
+
+  private recordCircuitSuccess(moduleInstanceId: string, taskId: string): void {
+    const resetTime = this.circuitBrokenUntil.get(moduleInstanceId);
+    if (!resetTime) {
+      this.errorCounts.delete(moduleInstanceId);
+      return;
+    }
+    if (this.circuitProbeTasks.get(moduleInstanceId) !== taskId) return;
+
+    this.resetErrorCount(moduleInstanceId);
+    this.logger.info(`Circuit breaker closed for ${moduleInstanceId}`);
+  }
+
+  private reopenCircuitForTerminalProbe(taskId: string): void {
+    for (const [moduleInstanceId, probeTaskId] of this.circuitProbeTasks) {
+      if (probeTaskId !== taskId) continue;
+
+      this.circuitProbeTasks.delete(moduleInstanceId);
+      this.circuitHalfOpen.delete(moduleInstanceId);
+      const resetMs =
+        this.config.app.circuit_breaker_reset_ms ?? 30 * 60 * 1000;
+      const resetTime = Date.now() + resetMs;
+      this.circuitBrokenUntil.set(moduleInstanceId, resetTime);
+      this.logger.warn(
+        `Circuit breaker probe ${taskId} failed for ${moduleInstanceId}; next probe after ${new Date(resetTime).toISOString()}`,
+      );
+      return;
+    }
   }
 
   // ==========================================================================
@@ -763,10 +1028,7 @@ export class TaskManager {
    * Handle browser disconnect event
    */
   private handleBrowserDisconnect(): void {
-    this.isBrowserAvailable = false;
-    this.logger.warn(
-      "Browser disconnected, operations will wait for restart...",
-    );
+    this.logger.warn("Browser disconnected; next browser use will relaunch it");
 
     // Invalidate all module contexts
     this.invalidateAllContexts();
@@ -776,8 +1038,18 @@ export class TaskManager {
    * Handle browser ready event (after restart)
    */
   private handleBrowserReady(): void {
-    this.isBrowserAvailable = true;
-    this.logger.info("Browser ready, resuming operations");
+    this.logger.info("Browser ready");
+  }
+
+  private subscribeBrowserEvents(): void {
+    this.removeBrowserDisconnectListener?.();
+    this.removeBrowserReadyListener?.();
+    this.removeBrowserDisconnectListener = onBrowserDisconnect(() =>
+      this.handleBrowserDisconnect(),
+    );
+    this.removeBrowserReadyListener = onBrowserReady(() =>
+      this.handleBrowserReady(),
+    );
   }
 
   /**
@@ -791,33 +1063,30 @@ export class TaskManager {
   }
 
   /**
-   * Check if error message indicates browser disconnect
-   */
-  private isBrowserDisconnectError(errorMessage: string): boolean {
-    const disconnectPatterns = [
-      "browser has been closed",
-      "browser disconnected",
-      "target closed",
-      "connection closed",
-      "browser was disconnected",
-    ];
-    const lowerMessage = errorMessage.toLowerCase();
-    return disconnectPatterns.some((pattern) => lowerMessage.includes(pattern));
-  }
-
-  /**
    * Mark task for retry (set back to PENDING)
    */
   private markTaskForRetry(taskId: string): boolean {
+    const row = this.db.get<{ retry_count: number }>(
+      "SELECT retry_count FROM sys_tasks WHERE id = ? AND status = 'RUNNING'",
+      [taskId],
+    );
+    if (!row) return false;
+    const retryNumber = row.retry_count + 1;
+    const baseDelayMs = Math.min(1000 * 2 ** (retryNumber - 1), 60_000);
+    const delayMs = baseDelayMs + Math.floor(Math.random() * baseDelayMs * 0.5);
+    const executeAt = new Date(Date.now() + delayMs).toISOString();
     const result = this.db.run(
       `UPDATE sys_tasks
-       SET status = 'PENDING', started_at = NULL, retry_count = retry_count + 1
+       SET status = 'PENDING', started_at = NULL, retry_count = retry_count + 1,
+           execute_at = ?
        WHERE id = ? AND status = 'RUNNING'`,
-      [taskId],
+      [executeAt, taskId],
     );
     if (result.changes !== 1) return false;
 
-    this.logger.info(`Task ${taskId} marked for retry`);
+    this.logger.info(
+      `Task ${taskId} marked for retry at ${executeAt} (delay: ${delayMs}ms)`,
+    );
     return true;
   }
 
@@ -829,6 +1098,7 @@ export class TaskManager {
    * Start browser recycle scheduler
    */
   private startBrowserRecycleScheduler(): void {
+    if (this.recycleIntervalId) clearInterval(this.recycleIntervalId);
     const intervalMinutes =
       this.config.app.browser_recycle_interval_minutes ?? 60;
     const intervalMs = intervalMinutes * 60 * 1000;
@@ -847,68 +1117,122 @@ export class TaskManager {
   }
 
   /**
-   * Recycle global browser
-   * Orchestrates: stop loops -> wait for tasks -> save sessions -> recycle browser -> restart loops
+   * Recycle the global browser after active work has drained.
    */
   private async recycleBrowser(): Promise<void> {
     return this.enqueueLifecycle(() => this.performBrowserRecycle());
   }
 
   private async performBrowserRecycle(): Promise<void> {
-    if (this.isRecycling) return;
-
-    this.isRecycling = true;
-    this.isBrowserAvailable = false;
+    if (this.lifecycleState !== "ACTIVE") return;
+    this.lifecycleState = "RECYCLING";
+    this.maintenanceType = "RECYCLE";
+    this.maintenanceStartedAt = new Date().toISOString();
     this.logger.info("Starting browser recycle...");
-
-    const loopModuleIds = Array.from(this.loopRunning.keys());
-    for (const instanceId of loopModuleIds) {
-      this.stopLoopModule(instanceId);
-    }
-
     try {
-      await Promise.all([
-        this.drainLoopExecutions(),
-        this.abortAndDrainTasks("Task aborted for browser recycle"),
-      ]);
+      await this.quiesceActiveWork("Browser recycle");
 
       for (const [instanceId, { instance }] of this.modules) {
         try {
-          await instance.saveAllSessions();
+          await instance.closeAllContexts();
         } catch (err) {
           this.logger.warn(
-            `Failed to save sessions for ${instanceId}: ${err instanceof Error ? err.message : "Unknown"}`,
+            `Failed to close contexts for ${instanceId}: ${err instanceof Error ? err.message : "Unknown"}`,
           );
-        } finally {
-          instance.invalidateAllContexts();
         }
       }
 
       await recycleGlobalBrowser();
       this.logger.info("Browser recycled successfully");
-
-      try {
-        this.logger.info(
-          "Running SQLite database VACUUM to reclaim disk space...",
-        );
-        this.db.exec("VACUUM;");
-        this.logger.info("SQLite database VACUUM completed successfully");
-      } catch (err) {
-        this.logger.error(
-          `Failed to vacuum SQLite database: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-
-      this.logger.info("Browser recycle completed, operations resumed");
+      this.logger.info(
+        "Browser recycle completed; next use will launch lazily",
+      );
     } finally {
-      this.isBrowserAvailable = true;
-      this.isRecycling = false;
-      if (this.isRunning && !this.isStandby) {
-        for (const [instanceId, module] of this.modules) {
-          if (module.instance.executeLoop) {
-            this.startLoopModule(instanceId, module);
-          }
-        }
+      this.maintenanceType = null;
+      this.maintenanceStartedAt = null;
+      if (this.isRunning) {
+        this.lifecycleState = "ACTIVE";
+        this.resumeLoops();
+      }
+    }
+  }
+
+  private startVacuumScheduler(): void {
+    if (this.vacuumIntervalId) clearInterval(this.vacuumIntervalId);
+    this.vacuumIntervalId = null;
+    if (this.config.app.vacuum_enabled === false) return;
+
+    this.vacuumIntervalId = setInterval(() => {
+      this.runScheduledVacuum().catch((error) => {
+        this.logger.error(
+          `SQLite VACUUM scheduler error: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    }, 60_000);
+    void this.runScheduledVacuum().catch((error) => {
+      this.logger.error(
+        `SQLite VACUUM scheduler error: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+
+  private async runScheduledVacuum(): Promise<void> {
+    if (
+      !this.isRunning ||
+      this.lifecycleState !== "ACTIVE" ||
+      this.config.app.vacuum_enabled === false
+    ) {
+      return;
+    }
+    const now = getZonedClock(
+      new Date(),
+      this.config.app.vacuum_timezone ?? "Asia/Jakarta",
+    );
+    const scheduledTime = this.config.app.vacuum_time ?? "03:00";
+    const currentMinute = clockToMinutes(now.time);
+    const scheduledMinute = clockToMinutes(scheduledTime);
+    if (this.vacuumRetryUntil !== 0 && this.vacuumRetryUntil < Date.now()) {
+      this.vacuumRetryUntil = 0;
+    }
+    if (
+      currentMinute >= scheduledMinute &&
+      currentMinute < scheduledMinute + 60 &&
+      this.lastVacuumDate !== now.date &&
+      this.vacuumRetryUntil === 0
+    ) {
+      this.vacuumRetryUntil =
+        Date.now() + (scheduledMinute + 60 - currentMinute) * 60_000;
+    }
+    if (
+      this.lastVacuumDate === now.date ||
+      this.vacuumRetryUntil < Date.now()
+    ) {
+      return;
+    }
+    await this.enqueueLifecycle(() => this.performVacuum(now.date));
+  }
+
+  private async performVacuum(vacuumDate: string): Promise<void> {
+    if (!this.isRunning || this.lifecycleState !== "ACTIVE") return;
+    this.lifecycleState = "MAINTENANCE";
+    this.maintenanceType = "VACUUM";
+    this.maintenanceStartedAt = new Date().toISOString();
+    const startedAt = Date.now();
+    try {
+      await this.quiesceActiveWork("VACUUM");
+      this.logger.info("Running scheduled SQLite VACUUM...");
+      this.db.exec("VACUUM;");
+      this.lastVacuumDate = vacuumDate;
+      this.vacuumRetryUntil = 0;
+      this.logger.info(
+        `Scheduled SQLite VACUUM completed in ${Date.now() - startedAt}ms`,
+      );
+    } finally {
+      this.maintenanceType = null;
+      this.maintenanceStartedAt = null;
+      if (this.isRunning) {
+        this.lifecycleState = "ACTIVE";
+        this.resumeLoops();
       }
     }
   }
@@ -922,15 +1246,67 @@ export class TaskManager {
    */
   getStatus(): {
     isRunning: boolean;
+    lifecycleState: LifecycleState;
     runningTasksCount: number;
     maxConcurrentTasks: number;
     registeredModules: string[];
+    pendingTasksCount: number;
+    browser: ReturnType<typeof getBrowserManagerStatus>;
+    browserContextsCount: number;
+    browserPagesCount: number;
+    loops: Array<{
+      id: string;
+      moduleInstanceId: string;
+      name: string;
+      state: LoopState;
+      intervalMs: number;
+      lastStartedAt?: string;
+      lastCompletedAt?: string;
+      lastDurationMs?: number;
+      errorCount: number;
+    }>;
+    maintenance: {
+      type: "VACUUM" | "RECYCLE" | null;
+      startedAt: string | null;
+    };
   } {
+    const resources = Array.from(this.modules.values()).reduce(
+      (total, { instance }) => {
+        const status = instance.getBrowserResourceStatus();
+        total.contexts += status.contexts;
+        total.pages += status.pages;
+        return total;
+      },
+      { contexts: 0, pages: 0 },
+    );
     return {
       isRunning: this.isRunning,
+      lifecycleState: this.lifecycleState,
       runningTasksCount: this.runningTasks.size,
       maxConcurrentTasks: this.config.app.max_concurrent_tasks,
       registeredModules: Array.from(this.modules.keys()),
+      pendingTasksCount:
+        this.db.get<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM sys_tasks WHERE status = 'PENDING'",
+        )?.count ?? 0,
+      browser: getBrowserManagerStatus(),
+      browserContextsCount: resources.contexts,
+      browserPagesCount: resources.pages,
+      loops: Array.from(this.loops.values()).map((loop) => ({
+        id: loop.id,
+        moduleInstanceId: loop.moduleInstanceId,
+        name: loop.name,
+        state: loop.state,
+        intervalMs: loop.intervalMs,
+        lastStartedAt: loop.lastStartedAt,
+        lastCompletedAt: loop.lastCompletedAt,
+        lastDurationMs: loop.lastDurationMs,
+        errorCount: loop.errorCount,
+      })),
+      maintenance: {
+        type: this.maintenanceType,
+        startedAt: this.maintenanceStartedAt,
+      },
     };
   }
 
@@ -949,68 +1325,57 @@ export class TaskManager {
   }
 
   /**
-   * Set standby mode (stop loops, cancel pending tasks, close browser)
+   * Set standby mode without changing pending task state.
    */
   async setStandby(standby: boolean): Promise<void> {
     return this.enqueueLifecycle(() => this.performSetStandby(standby));
   }
 
   private async performSetStandby(standby: boolean): Promise<void> {
-    if (this.isStandby === standby) return;
-    this.isStandby = standby;
-
     if (standby) {
+      if (this.lifecycleState === "STANDBY") return;
+      if (this.lifecycleState !== "ACTIVE") {
+        throw new Error(
+          `Cannot enter standby from lifecycle state ${this.lifecycleState}`,
+        );
+      }
+      this.lifecycleState = "PAUSING";
       this.logger.warn(
         "Bot entering STANDBY mode. Stopping all loop schedulers...",
       );
+      try {
+        await this.quiesceActiveWork("Standby");
 
-      // 1. Stop all loops
-      for (const instanceId of this.loopRunning.keys()) {
-        this.stopLoopModule(instanceId);
+        for (const [instanceId, { instance }] of this.modules) {
+          try {
+            await instance.closeAllContexts();
+          } catch (error) {
+            this.logger.warn(
+              `Failed to close contexts for ${instanceId}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+
+        await closeGlobalBrowser();
+        this.lifecycleState = "STANDBY";
+      } catch (error) {
+        this.lifecycleState = "ACTIVE";
+        this.resumeLoops();
+        throw error;
       }
-
-      await Promise.all([
-        this.drainLoopExecutions(),
-        this.abortAndDrainTasks("Bot entered standby mode"),
-      ]);
-
-      const pendingRows = this.db.all<TaskRow>(
-        `SELECT * FROM sys_tasks WHERE status = 'PENDING'`,
-      );
-      for (const row of pendingRows) {
-        this.markTaskFailed(
-          row.id,
-          "Bot is in standby mode",
-          row.source as TaskSource,
-          "PENDING",
+    } else {
+      if (this.lifecycleState === "ACTIVE") return;
+      if (this.lifecycleState !== "STANDBY") {
+        throw new Error(
+          `Cannot resume from lifecycle state ${this.lifecycleState}`,
         );
       }
-
-      for (const [instanceId, { instance }] of this.modules) {
-        try {
-          await instance.saveAllSessions();
-        } catch (error) {
-          this.logger.warn(
-            `Failed to save sessions for ${instanceId}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        } finally {
-          instance.invalidateAllContexts();
-        }
-      }
-
-      await closeGlobalBrowser();
-    } else {
       this.logger.info(
         "Bot exiting STANDBY mode. Resuming all loop schedulers...",
       );
-      onBrowserDisconnect(() => this.handleBrowserDisconnect());
-      onBrowserReady(() => this.handleBrowserReady());
-      // Restart loop modules
-      for (const [instanceId, module] of this.modules) {
-        if (module.instance.executeLoop) {
-          this.startLoopModule(instanceId, module);
-        }
-      }
+      this.subscribeBrowserEvents();
+      this.lifecycleState = "ACTIVE";
+      this.resumeLoops();
     }
   }
 
@@ -1056,18 +1421,20 @@ export class TaskManager {
 
     this.logger.info("Updating configuration and hot-reloading modules...");
     const previousConfig = this.config;
-    this.isReloading = true;
+    this.assertPendingTaskInstancesRemainConfigured(previousConfig, newConfig);
+    if (this.lifecycleState !== "ACTIVE") {
+      throw new Error(
+        `Cannot reload configuration from lifecycle state ${this.lifecycleState}`,
+      );
+    }
+    this.reloadTargetConfig = newConfig;
+    this.lifecycleState = "RELOADING";
     try {
-      // 1. Stop all loops
-      const loopModuleIds = Array.from(this.loopRunning.keys());
-      for (const instanceId of loopModuleIds) {
-        this.stopLoopModule(instanceId);
-      }
-
-      await Promise.all([
-        this.drainLoopExecutions(),
-        this.abortAndDrainTasks("Task aborted for configuration reload"),
-      ]);
+      await this.quiesceActiveWork("Configuration reload");
+      this.assertPendingTaskInstancesRemainConfigured(
+        previousConfig,
+        newConfig,
+      );
 
       // 3. Gracefully stop all modules, then unregister.
       for (const [instanceId, { instance }] of this.modules) {
@@ -1082,12 +1449,16 @@ export class TaskManager {
       }
 
       try {
+        configureBrowserLaunchOptions({ headless: newConfig.app.headless });
         await this.installModuleSet(newConfig);
       } catch (error) {
         this.logger.error(
           `Configuration reload failed, restoring previous modules: ${error instanceof Error ? error.message : String(error)}`,
         );
         try {
+          configureBrowserLaunchOptions({
+            headless: previousConfig.app.headless,
+          });
           await this.installModuleSet(previousConfig);
         } catch (rollbackError) {
           throw new AggregateError(
@@ -1101,10 +1472,41 @@ export class TaskManager {
       this.logger.info(
         "Dynamic configuration hot-reload completed successfully",
       );
+      this.startBrowserRecycleScheduler();
+      this.startVacuumScheduler();
     } finally {
-      this.isReloading = false;
+      if (this.isRunning) {
+        this.reloadTargetConfig = null;
+        this.lifecycleState = "ACTIVE";
+        this.resumeLoops();
+      }
     }
     return "applied";
+  }
+
+  private assertPendingTaskInstancesRemainConfigured(
+    previousConfig: AppConfig,
+    newConfig: AppConfig,
+  ): void {
+    for (const moduleConfig of previousConfig.modules) {
+      const sameInstance = newConfig.modules.find(
+        ({ module, name, enabled }) =>
+          module === moduleConfig.module &&
+          name === moduleConfig.name &&
+          enabled !== false,
+      );
+      if (sameInstance) continue;
+      const pendingCount =
+        this.db.get<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM sys_tasks
+           WHERE status = 'PENDING' AND module_instance_id = ?`,
+          [moduleConfig.name],
+        )?.count ?? 0;
+      if (pendingCount === 0) continue;
+      throw new Error(
+        `Cannot remove or rename module instance '${moduleConfig.name}' while it has ${pendingCount} pending tasks`,
+      );
+    }
   }
 
   private async installModuleSet(config: AppConfig): Promise<void> {
@@ -1112,7 +1514,6 @@ export class TaskManager {
       instanceId: string;
       instance: BaseModule;
       moduleName: string;
-      loopInterval?: number;
     }> = [];
 
     try {
@@ -1138,10 +1539,8 @@ export class TaskManager {
           instanceId: moduleConfig.name,
           instance,
           moduleName: moduleConfig.module,
-          loopInterval:
-            (moduleConfig.loop_interval as number | undefined) ||
-            (moduleConfig.recycle_interval as number | undefined),
         });
+        this.validateModuleLoops(moduleConfig.name, instance);
         await instance.setupSchema();
         await instance.init();
       }
@@ -1156,12 +1555,7 @@ export class TaskManager {
         module.instanceId,
         module.instance,
         module.moduleName,
-        module.loopInterval,
       );
-      if (module.instance.executeLoop && !this.isStandby) {
-        const registered = this.modules.get(module.instanceId);
-        if (registered) this.startLoopModule(module.instanceId, registered);
-      }
     }
   }
 
@@ -1225,4 +1619,31 @@ function stableJson(value: unknown): string {
       .join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
+}
+
+function getZonedClock(
+  date: Date,
+  timeZone: string,
+): { date: string; time: string } {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const values = Object.fromEntries(
+    parts.map(({ type, value }) => [type, value]),
+  );
+  return {
+    date: `${values.year}-${values.month}-${values.day}`,
+    time: `${values.hour}:${values.minute}`,
+  };
+}
+
+function clockToMinutes(time: string): number {
+  const [hour, minute] = time.split(":").map(Number);
+  return hour * 60 + minute;
 }

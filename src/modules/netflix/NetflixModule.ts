@@ -83,7 +83,8 @@ export class NetflixModule extends BaseModule {
       this.moduleConfig.password_list,
     );
 
-    const contextName = `${sanitizeEmail(email)}`;
+    const sessionName = sanitizeEmail(email);
+    const contextName = `${sessionName}:${task.id}`;
     this.logger.info(`Memulai reset password ${email}`);
 
     // Fetch contexts from module config
@@ -115,10 +116,15 @@ export class NetflixModule extends BaseModule {
     }
 
     // Create context and page
-    const context = await this.getOrCreateContext(contextName);
-    const page = await context.newPage();
+    const context = await this.getOrCreateContext(contextName, sessionName);
+    let page: Awaited<ReturnType<typeof context.newPage>> | null = null;
+    const abortHandler = () => {
+      if (page && !page.isClosed()) void page.close().catch(() => {});
+    };
+    task.signal.addEventListener("abort", abortHandler, { once: true });
 
     try {
+      page = await context.newPage();
       // 1. Auth Check
       await page.goto(CHANGE_PASSWORD_URL, { waitUntil: "domcontentloaded" });
       this.logger.info("Cek status login Netflix");
@@ -257,18 +263,19 @@ export class NetflixModule extends BaseModule {
       throw error;
     } finally {
       try {
-        await this.saveSession(contextName);
+        await this.saveSession(contextName, sessionName, context);
       } catch (error) {
         this.logger.warn(
           `Failed to save Netflix session: ${error instanceof Error ? error.message : String(error)}`,
         );
       } finally {
-        await page.close().catch(() => {});
-        const ctx = this.getContextByName(contextName);
-        if (ctx) {
-          await ctx.close().catch(() => {});
-          this.invalidateContext(contextName);
-        }
+        task.signal.removeEventListener("abort", abortHandler);
+        await page?.close().catch(() => {});
+        await this.closeNamedContext(contextName, context).catch((error) => {
+          this.logger.warn(
+            `Failed to close Netflix context: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
       }
     }
   }

@@ -35,6 +35,18 @@ export function getRegisteredModuleNames(): string[] {
 export const moduleSchemas: ModuleSchema[] = [
   {
     module: "shopee-order",
+    loops: [
+      {
+        name: "order-discovery",
+        label: "Order Discovery",
+        defaultIntervalMs: 10_000,
+      },
+      {
+        name: "auto-reply",
+        label: "Auto Reply",
+        defaultIntervalMs: 5_000,
+      },
+    ],
     fields: [
       {
         key: "loginKey",

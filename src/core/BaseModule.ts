@@ -6,7 +6,10 @@ import { randomUUID } from "node:crypto";
 import type { BrowserContext } from "playwright";
 import type { ModuleConfig } from "../types/config.type.js";
 import type { EmailContextSubscription } from "../types/connector.type.js";
-import type { ModuleDependencies } from "../types/module.type.ts";
+import type {
+  ModuleDependencies,
+  ModuleLoopDefinition,
+} from "../types/module.type.ts";
 import type { Task } from "../types/task.type.js";
 import {
   closeContext,
@@ -42,7 +45,9 @@ export abstract class BaseModule {
 
   // Browser context management (browser is global singleton)
   private static readonly DEFAULT_CONTEXT_NAME = "default";
-  protected browserContexts: Map<string, BrowserContext | null> = new Map();
+  protected browserContexts: Map<string, BrowserContext> = new Map();
+  private browserContextPromises: Map<string, Promise<BrowserContext>> =
+    new Map();
   private isRunning: boolean = false;
   private cleanupPromise: Promise<void> | null = null;
 
@@ -93,12 +98,9 @@ export abstract class BaseModule {
   // Optional methods - can be overridden by subclasses
   // ==========================================================================
 
-  /**
-   * Loop iteration handler - override this for loop modules
-   * This is called repeatedly by TaskManager at configured interval
-   * Each call represents ONE iteration of the loop
-   */
-  async executeLoop?(): Promise<void>;
+  getLoopDefinitions(): ModuleLoopDefinition[] {
+    return [];
+  }
 
   // ==========================================================================
   // Browser management helpers
@@ -110,6 +112,7 @@ export abstract class BaseModule {
    */
   protected async getOrCreateContext(
     contextName: string = BaseModule.DEFAULT_CONTEXT_NAME,
+    storageContextName: string = contextName,
   ): Promise<BrowserContext> {
     // Validate existing context - check if browser is still connected
     const existingContext = this.browserContexts.get(contextName);
@@ -129,17 +132,30 @@ export abstract class BaseModule {
       );
     }
 
-    // Get global browser instance (lazy initialization)
-    const browser = await getGlobalBrowser();
+    const pendingContext = this.browserContextPromises.get(contextName);
+    if (pendingContext) return pendingContext;
 
-    const storagePath = getStorageStatePath(this.instanceId, contextName);
-    const context = await createContext(browser, storagePath);
-    this.browserContexts.set(contextName, context);
-    this.logger.debug(
-      `Browser context '${contextName}' created from global browser`,
-    );
-
-    return context;
+    const creation = (async () => {
+      const browser = await getGlobalBrowser();
+      const storagePath = getStorageStatePath(
+        this.instanceId,
+        storageContextName,
+      );
+      const context = await createContext(browser, storagePath);
+      this.browserContexts.set(contextName, context);
+      this.logger.debug(
+        `Browser context '${contextName}' created from global browser`,
+      );
+      return context;
+    })();
+    this.browserContextPromises.set(contextName, creation);
+    try {
+      return await creation;
+    } finally {
+      if (this.browserContextPromises.get(contextName) === creation) {
+        this.browserContextPromises.delete(contextName);
+      }
+    }
   }
 
   /**
@@ -149,8 +165,16 @@ export abstract class BaseModule {
    */
   invalidateContext(
     contextName: string = BaseModule.DEFAULT_CONTEXT_NAME,
+    expectedContext?: BrowserContext,
   ): void {
+    if (
+      expectedContext &&
+      this.browserContexts.get(contextName) !== expectedContext
+    ) {
+      return;
+    }
     this.browserContexts.delete(contextName);
+    this.browserContextPromises.delete(contextName);
     this.logger.debug(`Browser context '${contextName}' invalidated`);
   }
 
@@ -159,6 +183,7 @@ export abstract class BaseModule {
    */
   invalidateAllContexts(): void {
     this.browserContexts.clear();
+    this.browserContextPromises.clear();
     this.logger.debug("All browser contexts invalidated");
   }
 
@@ -168,13 +193,27 @@ export abstract class BaseModule {
    */
   async saveSession(
     contextName: string = BaseModule.DEFAULT_CONTEXT_NAME,
+    storageContextName: string = contextName,
+    expectedContext?: BrowserContext,
   ): Promise<void> {
-    const context = this.browserContexts.get(contextName);
+    const context = expectedContext ?? this.browserContexts.get(contextName);
     if (!context) return;
 
-    const storagePath = getStorageStatePath(this.instanceId, contextName);
+    const storagePath = getStorageStatePath(
+      this.instanceId,
+      storageContextName,
+    );
     await saveStorageState(context, storagePath);
-    this.logger.debug(`Session '${contextName}' saved`);
+    this.logger.debug(`Session '${storageContextName}' saved`);
+  }
+
+  protected async closeNamedContext(
+    contextName: string,
+    context: BrowserContext,
+  ): Promise<void> {
+    await closeContext(context);
+    this.invalidateContext(contextName, context);
+    this.logger.debug(`Context '${contextName}' closed`);
   }
 
   /**
@@ -195,6 +234,36 @@ export abstract class BaseModule {
 
     if (errors.length) {
       throw new AggregateError(errors, "Failed to save one or more sessions");
+    }
+  }
+
+  async closeAllContexts(saveSessions = true): Promise<void> {
+    if (saveSessions) {
+      try {
+        await this.saveAllSessions();
+      } catch (error) {
+        this.logger.warn(
+          `Module session save failed before context close: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    const contexts = Array.from(this.browserContexts.entries());
+    const errors: unknown[] = [];
+    for (const [contextName, context] of contexts) {
+      try {
+        await closeContext(context);
+        this.invalidateContext(contextName, context);
+        this.logger.debug(`Context '${contextName}' closed`);
+      } catch (error) {
+        errors.push(error);
+        this.logger.warn(
+          `Failed to close context '${contextName}': ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (errors.length) {
+      throw new AggregateError(errors, "Failed to close one or more contexts");
     }
   }
 
@@ -229,22 +298,7 @@ export abstract class BaseModule {
       this.setRunning(false);
       this.eventBus.off("socket:status", this.socketStatusHandler);
 
-      try {
-        await this.saveAllSessions();
-      } catch (error) {
-        this.logger.warn(
-          `Module session save failed during cleanup: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      } finally {
-        const contexts = Array.from(this.browserContexts.entries());
-        this.browserContexts.clear();
-        for (const [contextName, context] of contexts) {
-          if (context) {
-            await closeContext(context);
-          }
-          this.logger.debug(`Context '${contextName}' closed`);
-        }
-      }
+      await this.closeAllContexts();
 
       this.logger.info("Module cleanup completed");
     })();
@@ -650,7 +704,11 @@ export abstract class BaseModule {
    * Backward compatible - sets default context
    */
   setBrowserContext(context: BrowserContext | null): void {
-    this.browserContexts.set(BaseModule.DEFAULT_CONTEXT_NAME, context);
+    if (context) {
+      this.browserContexts.set(BaseModule.DEFAULT_CONTEXT_NAME, context);
+    } else {
+      this.browserContexts.delete(BaseModule.DEFAULT_CONTEXT_NAME);
+    }
   }
 
   /**
@@ -665,6 +723,18 @@ export abstract class BaseModule {
    */
   getContextNames(): string[] {
     return Array.from(this.browserContexts.keys());
+  }
+
+  getBrowserResourceStatus(): { contexts: number; pages: number } {
+    let pages = 0;
+    for (const context of this.browserContexts.values()) {
+      try {
+        pages += context.pages().length;
+      } catch {
+        // A concurrently disconnected browser will invalidate this map shortly.
+      }
+    }
+    return { contexts: this.browserContexts.size, pages };
   }
 
   /**

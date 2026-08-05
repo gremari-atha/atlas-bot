@@ -102,16 +102,23 @@ export class ConfigLoader {
 
     if (
       typeof section.max_concurrent_tasks !== "number" ||
-      section.max_concurrent_tasks < 1
+      !Number.isInteger(section.max_concurrent_tasks) ||
+      section.max_concurrent_tasks < 1 ||
+      section.max_concurrent_tasks > 20
     ) {
-      throw new Error("[app.max_concurrent_tasks] must be a positive number");
+      throw new Error(
+        "[app.max_concurrent_tasks] must be an integer between 1 and 20",
+      );
     }
 
     if (
       typeof section.task_timeout_ms !== "number" ||
-      section.task_timeout_ms < 1000
+      section.task_timeout_ms < 1000 ||
+      section.task_timeout_ms > 600_000
     ) {
-      throw new Error("[app.task_timeout_ms] must be a number >= 1000");
+      throw new Error(
+        "[app.task_timeout_ms] must be a number between 1000 and 600000",
+      );
     }
 
     if (
@@ -146,18 +153,45 @@ export class ConfigLoader {
     }
 
     const apiUrl = validateApiUrl((section.api_url as string) ?? "");
+    const browserRecycleInterval = section.browser_recycle_interval_minutes as
+      | number
+      | undefined;
+    if (
+      browserRecycleInterval !== undefined &&
+      (!Number.isFinite(browserRecycleInterval) || browserRecycleInterval < 1)
+    ) {
+      throw new Error(
+        "[app.browser_recycle_interval_minutes] must be a number >= 1",
+      );
+    }
+
+    const vacuumEnabled =
+      (section.vacuum_enabled as boolean | undefined) ?? true;
+    if (typeof vacuumEnabled !== "boolean") {
+      throw new Error("[app.vacuum_enabled] must be a boolean");
+    }
+    const vacuumTime = (section.vacuum_time as string | undefined) ?? "03:00";
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(vacuumTime)) {
+      throw new Error("[app.vacuum_time] must use HH:mm format");
+    }
+    const vacuumTimezone =
+      (section.vacuum_timezone as string | undefined) ?? "Asia/Jakarta";
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: vacuumTimezone }).format();
+    } catch {
+      throw new Error("[app.vacuum_timezone] must be a valid IANA timezone");
+    }
 
     return {
       name: section.name,
       max_concurrent_tasks: section.max_concurrent_tasks,
       task_timeout_ms: section.task_timeout_ms,
       headless: (section.headless as boolean | undefined) ?? false,
-      default_loop_interval: section.default_loop_interval as
-        | number
-        | undefined,
       api_url: apiUrl,
-      browser_recycle_interval_minutes:
-        section.browser_recycle_interval_minutes as number | undefined,
+      browser_recycle_interval_minutes: browserRecycleInterval,
+      vacuum_enabled: vacuumEnabled,
+      vacuum_time: vacuumTime,
+      vacuum_timezone: vacuumTimezone,
       circuit_breaker_threshold: circuitBreakerThreshold,
       circuit_breaker_reset_ms: circuitBreakerResetMs,
     };
@@ -258,6 +292,38 @@ export class ConfigLoader {
       }
       instanceNames.add(m.name);
 
+      if (m.loop_interval !== undefined || m.recycle_interval !== undefined) {
+        throw new Error(
+          `[[modules]][${index}] uses legacy loop interval fields; use loop_intervals instead`,
+        );
+      }
+      const loopIntervals = m.loop_intervals;
+      if (
+        loopIntervals !== undefined &&
+        (!loopIntervals ||
+          typeof loopIntervals !== "object" ||
+          Array.isArray(loopIntervals))
+      ) {
+        throw new Error(`[[modules]][${index}].loop_intervals must be a map`);
+      }
+      if (loopIntervals) {
+        for (const [loopName, interval] of Object.entries(
+          loopIntervals as Record<string, unknown>,
+        )) {
+          if (
+            !loopName ||
+            typeof interval !== "number" ||
+            !Number.isInteger(interval) ||
+            interval < 100 ||
+            interval > 86_400_000
+          ) {
+            throw new Error(
+              `[[modules]][${index}].loop_intervals.${loopName} must be an integer between 100 and 86400000`,
+            );
+          }
+        }
+      }
+
       return {
         ...m,
         module: m.module,
@@ -271,19 +337,37 @@ export class ConfigLoader {
    */
   save(config: AppConfig): void {
     const validated = this.validate(config);
-    const tomlContent = this.stringifyToml(validated);
+    this.writeConfigContent(this.stringifyToml(validated));
+    this.config = validated;
+  }
+
+  private writeConfigContent(tomlContent: string): void {
     const temporaryPath = `${this.configPath}.tmp`;
     try {
       writeFileSync(temporaryPath, tomlContent, {
         encoding: "utf-8",
         mode: 0o600,
       });
-      renameSync(temporaryPath, this.configPath);
+      try {
+        renameSync(temporaryPath, this.configPath);
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !("code" in error) ||
+          error.code !== "EBUSY"
+        ) {
+          throw error;
+        }
+        writeFileSync(this.configPath, tomlContent, {
+          encoding: "utf-8",
+          mode: 0o600,
+        });
+        rmSync(temporaryPath, { force: true });
+      }
     } catch (error) {
       rmSync(temporaryPath, { force: true });
       throw error;
     }
-    this.config = validated;
   }
 
   /**
@@ -342,7 +426,7 @@ export class ConfigLoader {
         toml += "[[modules]]\n";
         for (const [key, value] of Object.entries(mod)) {
           if (value !== undefined) {
-            toml += `${key} = ${JSON.stringify(value)}\n`;
+            toml += `${key} = ${formatTomlValue(value)}\n`;
           }
         }
         toml += "\n";
@@ -351,4 +435,13 @@ export class ConfigLoader {
 
     return toml;
   }
+}
+
+function formatTomlValue(value: unknown): string {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return `{ ${Object.entries(value as Record<string, unknown>)
+      .map(([key, item]) => `${JSON.stringify(key)} = ${JSON.stringify(item)}`)
+      .join(", ")} }`;
+  }
+  return JSON.stringify(value);
 }

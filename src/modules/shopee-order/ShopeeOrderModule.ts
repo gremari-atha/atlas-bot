@@ -6,9 +6,13 @@ import type { Page } from "playwright";
 import { BaseModule } from "../../core/BaseModule.js";
 import type { ModuleConfig } from "../../types/config.type.js";
 import { ElementNotFoundError } from "../../types/errors.js";
-import type { ModuleDependencies } from "../../types/module.type.js";
+import type {
+  ModuleDependencies,
+  ModuleLoopDefinition,
+} from "../../types/module.type.js";
 import type { Task } from "../../types/task.type.js";
-import { jitter, randBetween } from "../../utils/time.js";
+import { isBrowserDisconnectError } from "../../utils/browser.js";
+import { jitter } from "../../utils/time.js";
 import {
   checkProductNames,
   copyAccountTemplate,
@@ -17,8 +21,6 @@ import {
 import {
   DEFAULT_TIMEOUT_MS,
   MAX_RETRY_ATTEMPT,
-  MAX_WAIT_TIME_MS,
-  MIN_WAIT_TIME_MS,
   ORDER_DETAIL_URL,
   ORDER_LIST_URL,
   STATUS_PATTERNS,
@@ -42,10 +44,12 @@ import {
   canSendAutoReply,
   claimOrderForProcessing,
   claimQueuedOrdersForEnqueue,
+  getFollowUpCheckpoint,
   getOrder,
   isFollowUpEnqueued,
   recoverOrphanedOrders,
   releaseOrderForRetry,
+  saveFollowUpCheckpoint,
   saveOrUpdateLastChat,
   updateOrderStatus,
 } from "./helpers/db.helper.js";
@@ -78,9 +82,6 @@ export class ShopeeOrderModule extends BaseModule {
   private orderPage: Page | null = null;
   private chatPage: Page | null = null;
   private isLanguageSelected: boolean = false;
-  private chatLoopActive: boolean = false;
-  private chatTimeoutId: NodeJS.Timeout | null = null;
-  private activeChatPromise: Promise<void> | null = null;
 
   constructor(
     deps: ModuleDependencies,
@@ -134,6 +135,16 @@ export class ShopeeOrderModule extends BaseModule {
       );
     `);
 
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS shopee_follow_up_checkpoint (
+        module_instance_id TEXT NOT NULL,
+        orderId TEXT NOT NULL,
+        next_message_index INTEGER NOT NULL DEFAULT 0,
+        updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (module_instance_id, orderId)
+      );
+    `);
+
     this.logger.info("Database schema initialized");
   }
 
@@ -158,143 +169,165 @@ export class ShopeeOrderModule extends BaseModule {
   }
 
   async stop(): Promise<void> {
-    this.chatLoopActive = false;
-    if (this.chatTimeoutId) {
-      clearTimeout(this.chatTimeoutId);
-      this.chatTimeoutId = null;
-    }
-    if (this.activeChatPromise) {
-      this.logger.info("Waiting for active chat check to complete...");
-      try {
-        await this.activeChatPromise;
-      } catch {}
-    }
     await this.cleanup();
     this.orderPage = null;
     this.chatPage = null;
     this.logger.info("ShopeeOrderModule stopped");
   }
 
+  getLoopDefinitions(): ModuleLoopDefinition[] {
+    return [
+      {
+        name: "order-discovery",
+        defaultIntervalMs: 10_000,
+        execute: (signal) => this.runOrderDiscovery(signal),
+      },
+      {
+        name: "auto-reply",
+        defaultIntervalMs: 5_000,
+        enabled: this.moduleConfig.auto_reply_chat === true,
+        execute: (signal) => this.checkAndReplyChats(signal),
+      },
+    ];
+  }
+
   // ==========================================================================
   // Loop handler
   // ==========================================================================
 
-  async executeLoop(): Promise<void> {
-    // Gunakan dedicated page untuk loop, buat baru jika belum ada atau sudah ditutup
-    if (!this.orderPage || this.orderPage.isClosed()) {
-      const context = await this.getOrCreateContext("shopee");
-      this.orderPage = await context.newPage();
-      this.orderPage.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
-    }
-
-    if (this.orderPage.url() === "about:blank") {
-      await this.orderPage.goto(ORDER_LIST_URL, {
-        waitUntil: "domcontentloaded",
-      });
-      if (!this.isLanguageSelected) {
-        await selectLanguage(this.orderPage);
-        this.isLanguageSelected = true;
+  private async runOrderDiscovery(signal: AbortSignal): Promise<void> {
+    let shouldRefresh = false;
+    let stopReason: string | null = null;
+    try {
+      signal.throwIfAborted();
+      // Gunakan dedicated page untuk loop, buat baru jika belum ada atau sudah ditutup
+      if (!this.orderPage || this.orderPage.isClosed()) {
+        const context = await this.getOrCreateContext("shopee");
+        signal.throwIfAborted();
+        this.orderPage = await context.newPage();
+        this.orderPage.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
       }
-    }
+      const orderPage = this.orderPage;
+      const abortHandler = () => {
+        if (!orderPage.isClosed()) void orderPage.close().catch(() => {});
+      };
+      signal.addEventListener("abort", abortHandler, { once: true });
 
-    // Check if on login this.loopPage
-    if (this.orderPage.url().includes(URL_PATTERNS.LOGIN)) {
       try {
-        this.logger.info("Mencoba Login ke Shopee");
-        await handleLogin(
-          this.orderPage,
-          this.moduleConfig.loginKey,
-          this.moduleConfig.password,
-        );
-        this.logger.info("Login ke Shopee Berhasil");
-        await this.saveSession("shopee");
-      } catch (error) {
-        await this.requestStop((error as Error).message);
-        this.logger.error(
-          `Module akan dihentikan karena Shopee Gagal Login: ${(error as Error).message}`,
-          {
-            instanceId: this.instanceId,
-          },
-          {
-            level: "ERROR",
-            context: "ShopeeLogin",
-            customMessage: `‼️ Shopee ${this.instanceId} pada bot akan dihentikan.\nTerjadi kegagalan saat login: ${(error as Error).message}`,
-          },
-        );
-        throw error;
-      }
-    }
-
-    // Check if on verify this.loopPage
-    if (this.orderPage.url().includes(URL_PATTERNS.VERIFY)) {
-      try {
-        await handleVerify(this.orderPage);
-      } catch (error) {
-        await this.requestStop((error as Error).message);
-        this.logger.error(
-          `Module akan dihentikan karena Shopee Gagal Verify login: ${(error as Error).message}`,
-          {
-            instanceId: this.instanceId,
-          },
-          {
-            level: "ERROR",
-            context: "ShopeeLogin",
-            customMessage: `‼️ Shopee ${this.instanceId} pada bot akan dihentikan.\nTerjadi kegagalan saat Verify login: ${(error as Error).message}`,
-          },
-        );
-        throw error;
-      }
-    }
-
-    // Ensure we're on order list this.loopPage after login/verify
-    if (!this.orderPage.url().includes(URL_PATTERNS.NEW_ORDER_LIST)) {
-      await this.orderPage.goto(ORDER_LIST_URL, {
-        waitUntil: "domcontentloaded",
-      });
-    } else {
-      // Get order cards
-      const { orderIds, message: extractOrderErrorMsg } = await extractOrderIds(
-        this.orderPage,
-      );
-
-      if (extractOrderErrorMsg) {
-        this.logger.warn(extractOrderErrorMsg);
-      }
-
-      if (orderIds.length > 0) {
-        // Update status to queued
-        for (const id of orderIds) {
-          addNewOrder(this.db, this.instanceId, id);
-        }
-      }
-
-      // Claim queued orders before enqueueing so the same orderId is only scheduled once.
-      const processableOrders = claimQueuedOrdersForEnqueue(
-        this.db,
-        this.instanceId,
-        (taskId, order) => {
-          this.taskManager.enqueueTask({
-            id: taskId,
-            moduleInstanceId: this.instanceId,
-            type: "processOrder",
-            payload: { orderId: order.orderId, status: order.status },
+        if (orderPage.url() === "about:blank") {
+          await orderPage.goto(ORDER_LIST_URL, {
+            waitUntil: "domcontentloaded",
           });
-        },
-      );
-      if (processableOrders.length) {
-        this.logger.info(
-          `Enqueued ${processableOrders.length} Shopee orders for processing`,
-        );
-      }
+          if (!this.isLanguageSelected) {
+            await selectLanguage(orderPage);
+            this.isLanguageSelected = true;
+          }
+        }
 
-      // Start auto reply chat loop in background if enabled and not already active
-      if (this.moduleConfig.auto_reply_chat && !this.chatLoopActive) {
-        this.startChatLoop();
-      }
+        // Check if on login this.loopPage
+        if (orderPage.url().includes(URL_PATTERNS.LOGIN)) {
+          try {
+            this.logger.info("Mencoba Login ke Shopee");
+            await handleLogin(
+              orderPage,
+              this.moduleConfig.loginKey,
+              this.moduleConfig.password,
+            );
+            this.logger.info("Login ke Shopee Berhasil");
+            await this.saveSession("shopee");
+          } catch (error) {
+            stopReason = (error as Error).message;
+            this.logger.error(
+              `Module akan dihentikan karena Shopee Gagal Login: ${(error as Error).message}`,
+              {
+                instanceId: this.instanceId,
+              },
+              {
+                level: "ERROR",
+                context: "ShopeeLogin",
+                customMessage: `‼️ Shopee ${this.instanceId} pada bot akan dihentikan.\nTerjadi kegagalan saat login: ${(error as Error).message}`,
+              },
+            );
+            throw error;
+          }
+        }
 
-      // Reload this.loopPage and wait before next loop
-      await this.sleep(randBetween(MIN_WAIT_TIME_MS, MAX_WAIT_TIME_MS));
-      await refreshOrderList(this.orderPage);
+        // Check if on verify this.loopPage
+        if (orderPage.url().includes(URL_PATTERNS.VERIFY)) {
+          try {
+            await handleVerify(orderPage);
+          } catch (error) {
+            stopReason = (error as Error).message;
+            this.logger.error(
+              `Module akan dihentikan karena Shopee Gagal Verify login: ${(error as Error).message}`,
+              {
+                instanceId: this.instanceId,
+              },
+              {
+                level: "ERROR",
+                context: "ShopeeLogin",
+                customMessage: `‼️ Shopee ${this.instanceId} pada bot akan dihentikan.\nTerjadi kegagalan saat Verify login: ${(error as Error).message}`,
+              },
+            );
+            throw error;
+          }
+        }
+
+        // Ensure we're on order list this.loopPage after login/verify
+        if (!orderPage.url().includes(URL_PATTERNS.NEW_ORDER_LIST)) {
+          await orderPage.goto(ORDER_LIST_URL, {
+            waitUntil: "domcontentloaded",
+          });
+        } else {
+          // Get order cards
+          const { orderIds, message: extractOrderErrorMsg } =
+            await extractOrderIds(orderPage);
+
+          if (extractOrderErrorMsg) {
+            this.logger.warn(extractOrderErrorMsg);
+          }
+
+          if (orderIds.length > 0) {
+            // Update status to queued
+            for (const id of orderIds) {
+              addNewOrder(this.db, this.instanceId, id);
+            }
+          }
+
+          // Claim queued orders before enqueueing so the same orderId is only scheduled once.
+          const processableOrders = claimQueuedOrdersForEnqueue(
+            this.db,
+            this.instanceId,
+            (taskId, order) => {
+              this.taskManager.enqueueTask({
+                id: taskId,
+                moduleInstanceId: this.instanceId,
+                type: "processOrder",
+                payload: { orderId: order.orderId, status: order.status },
+              });
+            },
+          );
+          if (processableOrders.length) {
+            this.logger.info(
+              `Enqueued ${processableOrders.length} Shopee orders for processing`,
+            );
+          }
+
+          shouldRefresh = true;
+        }
+      } finally {
+        signal.removeEventListener("abort", abortHandler);
+      }
+    } catch (error) {
+      if (stopReason) await this.requestStop(stopReason);
+      throw error;
+    }
+
+    if (shouldRefresh) {
+      signal.throwIfAborted();
+      if (this.orderPage && !this.orderPage.isClosed()) {
+        await refreshOrderList(this.orderPage);
+      }
     }
   }
 
@@ -575,6 +608,12 @@ export class ShopeeOrderModule extends BaseModule {
         releaseOrderForRetry(this.db, this.instanceId, orderId, task.id);
         throw error;
       }
+      if (
+        isBrowserDisconnectError(error) &&
+        task.retryCount < task.maxRetries
+      ) {
+        throw error;
+      }
       const primaryError =
         error instanceof Error ? error : new Error(String(error));
       updateOrderStatus(this.db, this.instanceId, orderId, "failed", task.id);
@@ -646,9 +685,14 @@ export class ShopeeOrderModule extends BaseModule {
       const chatInput = await ensureChatOpen(page);
       const messages = this.moduleConfig.follow_up_messages;
       if (messages?.length) {
-        for (const msg of messages) {
+        const startIndex = Math.min(
+          getFollowUpCheckpoint(this.db, this.instanceId, orderId),
+          messages.length,
+        );
+        for (let index = startIndex; index < messages.length; index++) {
           task.signal.throwIfAborted();
-          await sendChatMessage(chatInput, msg, task.signal);
+          await sendChatMessage(chatInput, messages[index], task.signal);
+          saveFollowUpCheckpoint(this.db, this.instanceId, orderId, index + 1);
         }
         this.logger.info(
           `Follow-up messages successfully sent for order ${orderId}`,
@@ -673,59 +717,38 @@ export class ShopeeOrderModule extends BaseModule {
     }
   }
 
-  private async startChatLoop(): Promise<void> {
-    if (this.chatLoopActive) return;
-    this.chatLoopActive = true;
-
-    const runChat = async () => {
-      if (!this.getIsRunning() || !this.chatLoopActive) {
-        this.chatLoopActive = false;
-        return;
-      }
-
-      if (this.moduleConfig.auto_reply_chat) {
-        this.activeChatPromise = this.checkAndReplyChats();
-        try {
-          await this.activeChatPromise;
-        } catch {
-        } finally {
-          this.activeChatPromise = null;
-        }
-      }
-
-      if (this.getIsRunning() && this.chatLoopActive) {
-        this.chatTimeoutId = setTimeout(runChat, 5000);
-      }
-    };
-
-    runChat();
-    this.logger.info("Auto reply chat loop started");
-  }
-
-  private async checkAndReplyChats(): Promise<void> {
+  private async checkAndReplyChats(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
     if (!this.chatPage || this.chatPage.isClosed()) {
       const context = await this.getOrCreateContext("shopee");
+      signal.throwIfAborted();
       this.chatPage = await context.newPage();
       this.chatPage.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
     }
-
-    if (
-      this.chatPage.url() === "about:blank" ||
-      !this.chatPage.url().includes(WEBCHAT_URL)
-    ) {
-      await this.chatPage.goto(WEBCHAT_URL, { waitUntil: "domcontentloaded" });
-    }
+    const chatPage = this.chatPage;
+    const abortHandler = () => {
+      if (!chatPage.isClosed()) void chatPage.close().catch(() => {});
+    };
+    signal.addEventListener("abort", abortHandler, { once: true });
 
     try {
-      await ensureShopeeChatboxInAllBuyer(this.chatPage);
-      const newChat = await getAllNewChat(this.chatPage);
+      if (
+        chatPage.url() === "about:blank" ||
+        !chatPage.url().includes(WEBCHAT_URL)
+      ) {
+        await chatPage.goto(WEBCHAT_URL, { waitUntil: "domcontentloaded" });
+      }
+
+      await ensureShopeeChatboxInAllBuyer(chatPage);
+      const newChat = await getAllNewChat(chatPage);
       if (newChat.length) {
         const messageToSend: string[] | undefined =
           this.moduleConfig.reply_messages;
         if (messageToSend?.length) {
           for (const chat of newChat) {
+            signal.throwIfAborted();
             if (canSendAutoReply(this.db, chat.username)) {
-              await replyNewChat(this.chatPage, chat.locator, messageToSend);
+              await replyNewChat(chatPage, chat.locator, messageToSend);
               saveOrUpdateLastChat(this.db, chat.username);
               this.logger.info(
                 `Auto reply successfully sent to ${chat.username}`,
@@ -742,6 +765,9 @@ export class ShopeeOrderModule extends BaseModule {
       this.logger.error(
         `Error in auto reply chat: ${(error as Error).message}`,
       );
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", abortHandler);
     }
   }
 }

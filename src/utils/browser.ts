@@ -1,5 +1,5 @@
 /**
- * Browser utilities for Playwright
+ * Browser utilities for Playwright.
  */
 
 import { existsSync, mkdirSync } from "node:fs";
@@ -12,7 +12,6 @@ import {
 } from "playwright";
 import { getProjectRoot } from "./path.js";
 
-// Default launch options
 const DEFAULT_LAUNCH_OPTIONS: LaunchOptions = {
   headless: false,
   channel: "chrome",
@@ -22,17 +21,189 @@ const DEFAULT_LAUNCH_OPTIONS: LaunchOptions = {
   ],
 };
 
-/**
- * Launch a new browser instance
- */
-export async function launchBrowser(options?: LaunchOptions): Promise<Browser> {
-  const mergedOptions = { ...DEFAULT_LAUNCH_OPTIONS, ...options };
-  return chromium.launch(mergedOptions);
+type BrowserCallback = () => void;
+type BrowserLauncher = (options: LaunchOptions) => Promise<Browser>;
+
+export interface BrowserManagerStatus {
+  connected: boolean;
+  generation: number;
+  launchCount: number;
+  disconnectCount: number;
+  launchFailureCount: number;
+  nextLaunchDelayMs: number;
+  launching: boolean;
+  closing: boolean;
 }
 
-/**
- * Create a new browser context with optional storage state
- */
+export class BrowserProcessManager {
+  private browser: Browser | null = null;
+  private launchPromise: Promise<Browser> | null = null;
+  private launchOptions: LaunchOptions = {};
+  private lifecycleGeneration = 0;
+  private browserGeneration = 0;
+  private launchCount = 0;
+  private disconnectCount = 0;
+  private launchFailureCount = 0;
+  private nextLaunchAt = 0;
+  private connectedAt = 0;
+  private closing = false;
+  private readonly disconnectCallbacks = new Set<BrowserCallback>();
+  private readonly readyCallbacks = new Set<BrowserCallback>();
+
+  constructor(
+    private readonly launcher: BrowserLauncher = (options) =>
+      chromium.launch(options),
+  ) {}
+
+  configure(options: LaunchOptions): void {
+    this.launchOptions = { ...this.launchOptions, ...options };
+  }
+
+  async getBrowser(options?: LaunchOptions): Promise<Browser> {
+    if (options) this.configure(options);
+    if (this.browser?.isConnected()) return this.browser;
+    if (this.launchPromise) return this.launchPromise;
+
+    const lifecycleGeneration = this.lifecycleGeneration;
+    const mergedOptions = {
+      ...DEFAULT_LAUNCH_OPTIONS,
+      ...this.launchOptions,
+    };
+
+    const launch = (async () => {
+      const delay = Math.max(0, this.nextLaunchAt - Date.now());
+      if (delay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      if (lifecycleGeneration !== this.lifecycleGeneration || this.closing) {
+        throw new Error("Browser launch superseded by lifecycle operation");
+      }
+
+      let browser: Browser;
+      try {
+        browser = await this.launcher(mergedOptions);
+      } catch (error) {
+        this.launchFailureCount++;
+        const baseDelay = Math.min(
+          1000 * 2 ** (this.launchFailureCount - 1),
+          16_000,
+        );
+        this.nextLaunchAt =
+          Date.now() + baseDelay + Math.floor(Math.random() * baseDelay * 0.5);
+        throw error;
+      }
+
+      if (lifecycleGeneration !== this.lifecycleGeneration || this.closing) {
+        await browser.close().catch(() => {});
+        throw new Error("Browser launch superseded by lifecycle operation");
+      }
+
+      this.browser = browser;
+      this.browserGeneration++;
+      this.launchCount++;
+      this.nextLaunchAt = 0;
+      this.connectedAt = Date.now();
+      const generation = this.browserGeneration;
+      browser.on("disconnected", () => {
+        this.handleDisconnect(browser, generation);
+      });
+
+      for (const callback of this.readyCallbacks) {
+        try {
+          callback();
+        } catch {
+          // Listener failures must not affect browser ownership.
+        }
+      }
+      return browser;
+    })();
+
+    this.launchPromise = launch;
+    try {
+      return await launch;
+    } finally {
+      if (this.launchPromise === launch) this.launchPromise = null;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.lifecycleGeneration++;
+    this.closing = true;
+    const browser = this.browser;
+    this.browser = null;
+
+    try {
+      if (browser) await browser.close();
+      if (this.launchPromise) await this.launchPromise.catch(() => {});
+    } finally {
+      this.closing = false;
+      this.launchFailureCount = 0;
+      this.nextLaunchAt = 0;
+    }
+  }
+
+  isConnected(): boolean {
+    return !!this.browser?.isConnected();
+  }
+
+  onDisconnect(callback: BrowserCallback): () => void {
+    this.disconnectCallbacks.add(callback);
+    return () => this.disconnectCallbacks.delete(callback);
+  }
+
+  onReady(callback: BrowserCallback): () => void {
+    this.readyCallbacks.add(callback);
+    return () => this.readyCallbacks.delete(callback);
+  }
+
+  getStatus(): BrowserManagerStatus {
+    return {
+      connected: this.isConnected(),
+      generation: this.browserGeneration,
+      launchCount: this.launchCount,
+      disconnectCount: this.disconnectCount,
+      launchFailureCount: this.launchFailureCount,
+      nextLaunchDelayMs: Math.max(0, this.nextLaunchAt - Date.now()),
+      launching: this.launchPromise !== null,
+      closing: this.closing,
+    };
+  }
+
+  private handleDisconnect(browser: Browser, generation: number): void {
+    if (browser !== this.browser || generation !== this.browserGeneration) {
+      return;
+    }
+
+    this.browser = null;
+    this.disconnectCount++;
+    if (Date.now() - this.connectedAt < 60_000) {
+      this.launchFailureCount++;
+      const baseDelay = Math.min(
+        1000 * 2 ** (this.launchFailureCount - 1),
+        16_000,
+      );
+      this.nextLaunchAt =
+        Date.now() + baseDelay + Math.floor(Math.random() * baseDelay * 0.5);
+    } else {
+      this.launchFailureCount = 0;
+      this.nextLaunchAt = 0;
+    }
+    for (const callback of this.disconnectCallbacks) {
+      try {
+        callback();
+      } catch {
+        // Listener failures must not trigger additional browser launches.
+      }
+    }
+  }
+}
+
+const browserManager = new BrowserProcessManager();
+
+export async function launchBrowser(options?: LaunchOptions): Promise<Browser> {
+  return chromium.launch({ ...DEFAULT_LAUNCH_OPTIONS, ...options });
+}
+
 export async function createContext(
   browser: Browser,
   storageStatePath?: string,
@@ -45,35 +216,21 @@ export async function createContext(
     timezoneId: "Asia/Jakarta",
   };
 
-  // Load storage state if exists
   if (storageStatePath && existsSync(storageStatePath)) {
     contextOptions.storageState = storageStatePath;
   }
-
   return browser.newContext(contextOptions);
 }
 
-/**
- * Save storage state (cookies, localStorage) to file
- */
 export async function saveStorageState(
   context: BrowserContext,
   path: string,
 ): Promise<void> {
-  // Ensure directory exists
   const dir = dirname(path);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
-  }
-
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   await context.storageState({ path });
 }
 
-/**
- * Get storage state path for a module instance and context
- * @param instanceId - Module instance ID
- * @param contextName - Context name (default: 'default')
- */
 export function getStorageStatePath(
   instanceId: string,
   contextName: string = "default",
@@ -85,262 +242,58 @@ export function getStorageStatePath(
   return resolve(getProjectRoot(), "session_data", filename);
 }
 
-/**
- * Close browser gracefully
- */
 export async function closeBrowser(browser: Browser): Promise<void> {
-  try {
-    await browser.close();
-  } catch {
-    // Ignore close errors
-  }
+  await browser.close();
 }
 
-/**
- * Close context gracefully
- */
 export async function closeContext(context: BrowserContext): Promise<void> {
-  try {
-    await context.close();
-  } catch {
-    // Ignore close errors
-  }
+  await context.close();
 }
-
-// ==========================================================================
-// Global Browser Singleton with Auto-Restart
-// ==========================================================================
-
-let globalBrowser: Browser | null = null;
-let lastLaunchOptions: LaunchOptions = {};
 
 export function configureBrowserLaunchOptions(options: LaunchOptions): void {
-  lastLaunchOptions = { ...lastLaunchOptions, ...options };
+  browserManager.configure(options);
 }
 
-// Auto-restart state
-let isIntentionalClose = false;
-let isRestarting = false;
-let restartAttempts = 0;
-
-// Callbacks
-type BrowserCallback = () => void;
-const disconnectCallbacks: BrowserCallback[] = [];
-const readyCallbacks: BrowserCallback[] = [];
-
-// Promise for waiters
-let browserReadyPromise: Promise<Browser> | null = null;
-let browserReadyResolve: ((browser: Browser) => void) | null = null;
-
-/**
- * Calculate backoff delay with exponential growth (max 16s)
- */
-function getBackoffDelay(): number {
-  const baseDelay = 1000;
-  const maxDelay = 16000;
-  return Math.min(baseDelay * 2 ** restartAttempts, maxDelay);
+export function getGlobalBrowser(options?: LaunchOptions): Promise<Browser> {
+  return browserManager.getBrowser(options);
 }
 
-/**
- * Handle browser disconnect event
- */
-async function handleBrowserDisconnect(): Promise<void> {
-  // Ignore if intentional close
-  if (isIntentionalClose) {
-    return;
-  }
-
-  // Prevent concurrent restarts
-  if (isRestarting) {
-    return;
-  }
-
-  isRestarting = true;
-  globalBrowser = null;
-
-  // Notify disconnect listeners
-  disconnectCallbacks.forEach((cb) => {
-    try {
-      cb();
-    } catch {
-      /* ignore */
-    }
-  });
-
-  // Setup promise for waiters
-  browserReadyPromise = new Promise((resolve) => {
-    browserReadyResolve = resolve;
-  });
-
-  // Exponential backoff restart
-  const delay = getBackoffDelay();
-  console.warn(
-    `[browser] Browser disconnected, restarting in ${delay}ms (attempt ${restartAttempts + 1})...`,
-  );
-
-  await new Promise((r) => setTimeout(r, delay));
-  restartAttempts++;
-
-  try {
-    const mergedOptions = { ...DEFAULT_LAUNCH_OPTIONS, ...lastLaunchOptions };
-    globalBrowser = await chromium.launch(mergedOptions);
-
-    // Register disconnect handler for new browser
-    globalBrowser.on("disconnected", () => {
-      handleBrowserDisconnect();
-    });
-
-    // Reset state on success
-    restartAttempts = 0;
-    isRestarting = false;
-
-    console.info("[browser] Browser restarted successfully");
-
-    // Notify ready listeners
-    readyCallbacks.forEach((cb) => {
-      try {
-        cb();
-      } catch {
-        /* ignore */
-      }
-    });
-
-    // Resolve promise for waiters
-    if (browserReadyResolve && globalBrowser) {
-      browserReadyResolve(globalBrowser);
-      browserReadyPromise = null;
-      browserReadyResolve = null;
-    }
-  } catch (err) {
-    isRestarting = false;
-    console.error(
-      `[browser] Failed to restart browser: ${err instanceof Error ? err.message : "Unknown"}`,
-    );
-    // Will retry on next getGlobalBrowser call
-  }
+export function closeGlobalBrowser(): Promise<void> {
+  return browserManager.close();
 }
 
-/**
- * Get or launch the global browser instance (lazy initialization)
- */
-export async function getGlobalBrowser(
-  options?: LaunchOptions,
-): Promise<Browser> {
-  // If currently restarting, wait for it
-  if (isRestarting && browserReadyPromise) {
-    return browserReadyPromise;
-  }
-
-  if (globalBrowser?.isConnected()) {
-    return globalBrowser;
-  }
-
-  // Save options for restart
-  if (options) {
-    configureBrowserLaunchOptions(options);
-  }
-
-  // Launch new global browser
-  const mergedOptions = { ...DEFAULT_LAUNCH_OPTIONS, ...lastLaunchOptions };
-  globalBrowser = await chromium.launch(mergedOptions);
-
-  // Register disconnect handler
-  globalBrowser.on("disconnected", () => {
-    handleBrowserDisconnect();
-  });
-
-  restartAttempts = 0;
-  return globalBrowser;
+export async function recycleGlobalBrowser(): Promise<void> {
+  await browserManager.close();
 }
 
-/**
- * Close the global browser instance (for graceful shutdown)
- */
-export async function closeGlobalBrowser(): Promise<void> {
-  isIntentionalClose = true;
-
-  if (globalBrowser) {
-    try {
-      await globalBrowser.close();
-    } catch {
-      // Ignore close errors
-    }
-    globalBrowser = null;
-  }
-
-  // Reset state
-  isIntentionalClose = false;
-  isRestarting = false;
-  restartAttempts = 0;
-  browserReadyPromise = null;
-  browserReadyResolve = null;
-  disconnectCallbacks.length = 0;
-  readyCallbacks.length = 0;
-}
-
-/**
- * Recycle global browser (close all contexts, close browser, relaunch)
- * Used by TaskManager for scheduled browser recycling
- */
-export async function recycleGlobalBrowser(): Promise<Browser> {
-  if (!globalBrowser) {
-    return getGlobalBrowser();
-  }
-
-  // Close all contexts first
-  const contexts = globalBrowser.contexts();
-  for (const ctx of contexts) {
-    try {
-      await ctx.close();
-    } catch {
-      /* ignore */
-    }
-  }
-
-  // Close browser
-  isIntentionalClose = true;
-  try {
-    await globalBrowser.close();
-  } catch {
-    /* ignore */
-  }
-  globalBrowser = null;
-  isIntentionalClose = false;
-
-  // Wait a bit before relaunching
-  await new Promise((r) => setTimeout(r, 2000));
-
-  // Relaunch and return new browser
-  return getGlobalBrowser();
-}
-
-/**
- * Check if global browser is available and connected
- */
 export function isGlobalBrowserConnected(): boolean {
-  return !!globalBrowser?.isConnected() && !isRestarting;
+  return browserManager.isConnected();
 }
 
-/**
- * Register callback for browser disconnect event
- */
-export function onBrowserDisconnect(callback: BrowserCallback): void {
-  disconnectCallbacks.push(callback);
+export function onBrowserDisconnect(callback: BrowserCallback): () => void {
+  return browserManager.onDisconnect(callback);
 }
 
-/**
- * Register callback for browser ready event (after restart)
- */
-export function onBrowserReady(callback: BrowserCallback): void {
-  readyCallbacks.push(callback);
+export function onBrowserReady(callback: BrowserCallback): () => void {
+  return browserManager.onReady(callback);
 }
 
-/**
- * Wait for browser to be ready (blocks during restart)
- */
-export async function waitForBrowserReady(): Promise<Browser> {
-  if (browserReadyPromise) {
-    return browserReadyPromise;
-  }
-  return getGlobalBrowser();
+export function waitForBrowserReady(): Promise<Browser> {
+  return browserManager.getBrowser();
+}
+
+export function getBrowserManagerStatus(): BrowserManagerStatus {
+  return browserManager.getStatus();
+}
+
+export function isBrowserDisconnectError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  const lowerMessage = message.toLowerCase();
+  return [
+    "browser has been closed",
+    "browser disconnected",
+    "target closed",
+    "connection closed",
+    "browser was disconnected",
+  ].some((pattern) => lowerMessage.includes(pattern));
 }

@@ -1,6 +1,13 @@
 import type { AuthCredentials } from "../core/auth.js";
 import type { ModuleConfig } from "./config.type.js";
 
+export interface ModuleLoopDefinition {
+  name: string;
+  defaultIntervalMs: number;
+  enabled?: boolean;
+  execute: (signal: AbortSignal) => Promise<void>;
+}
+
 export interface ModuleDependencies {
   db: import("../core/Database.ts").Database;
   logger: import("../core/Logger.ts").Logger;
@@ -36,4 +43,9 @@ export interface FieldSchema {
 export interface ModuleSchema {
   module: string;
   fields: FieldSchema[];
+  loops?: Array<{
+    name: string;
+    label: string;
+    defaultIntervalMs: number;
+  }>;
 }

@@ -2,8 +2,12 @@
 api_url = "https://api.volve-capital.com" # Base URL of the API (e.g. HTTP, WS will be derived automatically).
 name = "CHANGE_THIS_TO_YOUR_DESIRED_BOT_NAME"
 max_concurrent_tasks = 3
-task_timeout_ms = 300000
+task_timeout_ms = 600000
 headless = false # false = headed browser, true = headless browser
+browser_recycle_interval_minutes = 60
+vacuum_enabled = true
+vacuum_time = "03:00"
+vacuum_timezone = "Asia/Jakarta"
 
 # --- CIRCUIT BREAKER CONFIGURATION ---
 # circuit_breaker_threshold: Jumlah kegagalan tugas berturut-turut pada suatu modul sebelum sirkuit trip (putus).
@@ -24,7 +28,9 @@ level = "info"
 [[modules]]
 module = "shopee-order"
 name = "CHANGE_TO_YOUR_DESIRED_NAME_FOR_THIS_MODULE. usually same as your shopee shop name"
-recycle_interval = 30
+# Optional per-loop overrides. Defaults: order-discovery=10000, auto-reply=5000.
+# Legacy loop_interval/recycle_interval fields are not supported.
+loop_intervals = { "order-discovery" = 10000, "auto-reply" = 5000 }
 loginKey = "CHANGE_TO_YOUR_SHOPEE_LOGINKEY"
 password = "CHANGE_TO_YOUR_SHOPEE_PASSWORD"
 message_before = [
