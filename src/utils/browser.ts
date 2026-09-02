@@ -65,9 +65,10 @@ export class BrowserProcessManager {
     if (this.launchPromise) return this.launchPromise;
 
     const lifecycleGeneration = this.lifecycleGeneration;
-    const mergedOptions = {
+    const mergedOptions: LaunchOptions = {
       ...DEFAULT_LAUNCH_OPTIONS,
       ...this.launchOptions,
+      headless: false,
     };
 
     const launch = (async () => {
@@ -201,7 +202,11 @@ export class BrowserProcessManager {
 const browserManager = new BrowserProcessManager();
 
 export async function launchBrowser(options?: LaunchOptions): Promise<Browser> {
-  return chromium.launch({ ...DEFAULT_LAUNCH_OPTIONS, ...options });
+  return chromium.launch({
+    ...DEFAULT_LAUNCH_OPTIONS,
+    ...options,
+    headless: false,
+  });
 }
 
 export async function createContext(

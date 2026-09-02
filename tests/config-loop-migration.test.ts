@@ -77,3 +77,32 @@ password = "password"
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("headless configuration is rejected because browsers are always headed", () => {
+  const directory = mkdtempSync(join(tmpdir(), "atlas-bot-config-migration-"));
+  const configPath = join(directory, "config.toml");
+  writeFileSync(
+    configPath,
+    `[app]
+name = "test"
+api_url = "https://example.test"
+max_concurrent_tasks = 1
+task_timeout_ms = 1000
+headless = false
+[api]
+api_key = "secret"
+[connector]
+enabled = false
+[logger]
+level = "error"
+`,
+  );
+  try {
+    assert.throws(
+      () => new ConfigLoader(configPath).load(),
+      /headless.*no longer supported/,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

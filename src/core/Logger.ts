@@ -128,6 +128,18 @@ export class Logger {
     this.eventBus = eventBus;
   }
 
+  reconfigure(
+    config: LoggerConfig,
+    authCredentials: AuthCredentials,
+    baseApiUrl: string,
+    botName: string,
+  ): void {
+    this.winston.level = config.level;
+    this.authCredentials = authCredentials;
+    this.baseApiUrl = baseApiUrl;
+    this.botName = botName;
+  }
+
   debug(
     message: string,
     context?: LogContext,

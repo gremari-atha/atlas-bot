@@ -44,6 +44,19 @@ test("concurrent browser requests share one Chromium launch", async () => {
   assert.equal(manager.getStatus().launchCount, 1);
 });
 
+test("browser launch always remains headed", async () => {
+  let receivedOptions: LaunchOptions | undefined;
+  const browser = new FakeBrowser();
+  const manager = new BrowserProcessManager(async (options) => {
+    receivedOptions = options;
+    return browser as unknown as Browser;
+  });
+
+  await manager.getBrowser({ headless: true });
+
+  assert.equal(receivedOptions?.headless, false);
+});
+
 test("a stale browser disconnect cannot clear the active generation", async () => {
   const first = new FakeBrowser();
   const second = new FakeBrowser();

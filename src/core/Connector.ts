@@ -31,6 +31,13 @@ interface CustomWebSocket extends WebSocket {
   id?: string;
 }
 
+function getSocketBaseUrl(apiUrl: string): string {
+  const url = new URL(apiUrl);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.pathname = `${url.pathname.replace(/\/$/, "")}/ws`;
+  return url.toString();
+}
+
 export class Connector {
   private socketBaseUrl: string;
   private appName: string;
@@ -62,12 +69,7 @@ export class Connector {
     logger: Logger,
     eventBus: EventBus,
   ) {
-    const url = new URL(config.app.api_url);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    if (!url.pathname.endsWith("/ws")) {
-      url.pathname = `${url.pathname.replace(/\/$/, "")}/ws`;
-    }
-    this.socketBaseUrl = url.toString();
+    this.socketBaseUrl = getSocketBaseUrl(config.app.api_url);
     this.appName = config.app.name;
     this.config = config.connector;
     this.authCredentials = authCredentials;
@@ -266,6 +268,28 @@ export class Connector {
     return this.isConnected;
   }
 
+  async reconfigure(
+    config: AppConfig,
+    authCredentials: AuthCredentials,
+  ): Promise<void> {
+    const socketBaseUrl = getSocketBaseUrl(config.app.api_url);
+    const transportChanged =
+      socketBaseUrl !== this.socketBaseUrl ||
+      config.app.name !== this.appName ||
+      authCredentials.apiKey !== this.authCredentials.apiKey ||
+      config.connector.enabled !== this.config.enabled;
+
+    if (transportChanged) this.disconnect();
+    this.socketBaseUrl = socketBaseUrl;
+    this.appName = config.app.name;
+    this.config = config.connector;
+    this.authCredentials = authCredentials;
+
+    if (transportChanged && this.config.enabled) {
+      await this.connect();
+    }
+  }
+
   /**
    * Handle close event and schedule reconnection
    */
@@ -314,12 +338,10 @@ export class Connector {
         [data.taskId],
       );
 
-      const result = this.taskManager.getModuleInstanceByModuleName(
+      const configuredInstanceId = this.taskManager.resolveModuleInstanceId(
         data.module,
+        data.moduleInstanceId,
       );
-      const configuredInstanceId =
-        this.taskManager.resolveModuleInstanceId(data.module) ??
-        result?.instanceId;
       if (existing) {
         if ((existing.execution_id ?? "") !== executionId) {
           this.emitTaskReject({
@@ -352,7 +374,9 @@ export class Connector {
               )
           : false;
         const moduleMatches = configuredModule
-          ? configuredModule.module === data.module
+          ? configuredModule.module === data.module &&
+            (!data.moduleInstanceId ||
+              data.moduleInstanceId === existing.module_instance_id)
           : persistedRejectionMatches ||
             reloadDispatchMatches ||
             configuredInstanceId === existing.module_instance_id;
@@ -385,8 +409,19 @@ export class Connector {
       }
 
       if (!configuredInstanceId) {
-        this.logger.error(`Module not found: ${data.module}`);
-        this.persistDispatchRejection(data, `Module not found: ${data.module}`);
+        const candidates = this.taskManager
+          .getConfig()
+          .modules.filter(
+            ({ module, enabled }) =>
+              module === data.module && enabled !== false,
+          );
+        const message = data.moduleInstanceId
+          ? `Module instance not found or mismatched: ${data.moduleInstanceId}`
+          : candidates.length > 1
+            ? `Module instance is required for ambiguous module: ${data.module}`
+            : `Module not found: ${data.module}`;
+        this.logger.error(message);
+        this.persistDispatchRejection(data, message);
         return;
       }
 
@@ -635,6 +670,7 @@ export class Connector {
     config: AppConfig;
   }): Promise<void> {
     const previousConfig = structuredClone(this.taskManager.getConfig());
+    const previousCredentials = { apiKey: previousConfig.api.api_key };
     try {
       this.logger.info(
         "Received config-update from server, merging and writing to config.toml...",
@@ -647,11 +683,38 @@ export class Connector {
         this.taskManager.getModuleSchemas(),
       );
       const validatedConfig = loader.validate(mergedConfig);
-      await this.taskManager.updateConfig(validatedConfig);
+      const nextCredentials = { apiKey: validatedConfig.api.api_key };
+      this.logger.reconfigure(
+        validatedConfig.logger,
+        nextCredentials,
+        validatedConfig.app.api_url,
+        validatedConfig.app.name,
+      );
+      try {
+        await this.taskManager.updateConfig(validatedConfig);
+        await this.reconfigure(validatedConfig, nextCredentials);
+      } catch (error) {
+        this.logger.reconfigure(
+          previousConfig.logger,
+          previousCredentials,
+          previousConfig.app.api_url,
+          previousConfig.app.name,
+        );
+        await this.taskManager.updateConfig(previousConfig);
+        await this.reconfigure(previousConfig, previousCredentials);
+        throw error;
+      }
       try {
         loader.save(validatedConfig);
       } catch (saveError) {
+        this.logger.reconfigure(
+          previousConfig.logger,
+          previousCredentials,
+          previousConfig.app.api_url,
+          previousConfig.app.name,
+        );
         await this.taskManager.updateConfig(previousConfig);
+        await this.reconfigure(previousConfig, previousCredentials);
         throw saveError;
       }
       this.logger.info("config.toml updated successfully");

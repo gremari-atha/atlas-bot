@@ -181,23 +181,32 @@ export function getOrder(
   );
 }
 
-export function canSendAutoReply(db: Database, username: string): boolean {
+export function canSendAutoReply(
+  db: Database,
+  instanceId: string,
+  username: string,
+): boolean {
   const row = db.get<{ username: string }>(
     `SELECT username FROM shopee_chat
-     WHERE username = ?
+     WHERE module_instance_id = ?
+     AND username = ?
      AND lastChat > datetime('now', '-24 hours')`,
-    [username],
+    [instanceId, username],
   );
   return row === undefined;
 }
 
-export function saveOrUpdateLastChat(db: Database, username: string): void {
+export function saveOrUpdateLastChat(
+  db: Database,
+  instanceId: string,
+  username: string,
+): void {
   db.run(
-    `INSERT INTO shopee_chat (username, lastChat)
-     VALUES (?, datetime('now'))
-     ON CONFLICT(username)
+    `INSERT INTO shopee_chat (module_instance_id, username, lastChat)
+     VALUES (?, ?, datetime('now'))
+     ON CONFLICT(module_instance_id, username)
      DO UPDATE SET lastChat = datetime('now')`,
-    [username],
+    [instanceId, username],
   );
 }
 

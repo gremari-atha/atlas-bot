@@ -12,7 +12,6 @@ export interface AppConfig {
     name: string;
     max_concurrent_tasks: number;
     task_timeout_ms: number;
-    headless?: boolean;
     api_url: string; // Base URL untuk API (contoh: https://api.volve-capital.com)
     browser_recycle_interval_minutes?: number; // interval untuk global browser recycle (menit), default 60
     vacuum_enabled?: boolean;

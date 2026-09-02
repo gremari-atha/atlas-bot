@@ -13,7 +13,6 @@ import { Logger } from "./core/Logger.js";
 import { TaskManager } from "./core/TaskManager.js";
 import { getModuleFactory, getRegisteredModuleNames } from "./modules/index.js";
 import type { AppConfig } from "./types/config.type.js";
-import { configureBrowserLaunchOptions } from "./utils/browser.js";
 import { getProjectRoot } from "./utils/path.js";
 
 class Application {
@@ -35,7 +34,6 @@ class Application {
       const configLoader = new ConfigLoader();
       this.config = configLoader.load();
       console.log(`Configuration loaded: ${this.config.app.name}`);
-      configureBrowserLaunchOptions({ headless: this.config.app.headless });
       this.apiBaseUrl = this.config.app.api_url;
 
       // 2. Initialize database
@@ -98,7 +96,7 @@ class Application {
                 "Local config.toml change detected. Reloading...",
               );
               const newConfig = configLoader.load();
-              const result = await this.taskManager.updateConfig(newConfig);
+              const result = await this.applyConfig(newConfig);
               if (result === "applied") {
                 this.connector.sendConfigSync(newConfig);
               }
@@ -144,6 +142,41 @@ class Application {
         error instanceof Error ? error.message : "Unknown error",
       );
       process.exit(1);
+    }
+  }
+
+  private async applyConfig(
+    newConfig: AppConfig,
+  ): Promise<"applied" | "unchanged"> {
+    const previousConfig = this.config;
+    const previousApiBaseUrl = this.apiBaseUrl;
+    const previousAuthCredentials = this.authCredentials;
+    const nextApiBaseUrl = newConfig.app.api_url;
+    const nextAuthCredentials = { apiKey: newConfig.api.api_key };
+
+    this.logger.reconfigure(
+      newConfig.logger,
+      nextAuthCredentials,
+      nextApiBaseUrl,
+      newConfig.app.name,
+    );
+    try {
+      const result = await this.taskManager.updateConfig(newConfig);
+      await this.connector.reconfigure(newConfig, nextAuthCredentials);
+      this.config = newConfig;
+      this.apiBaseUrl = nextApiBaseUrl;
+      this.authCredentials = nextAuthCredentials;
+      return result;
+    } catch (error) {
+      this.logger.reconfigure(
+        previousConfig.logger,
+        previousAuthCredentials,
+        previousApiBaseUrl,
+        previousConfig.app.name,
+      );
+      await this.taskManager.updateConfig(previousConfig);
+      await this.connector.reconfigure(previousConfig, previousAuthCredentials);
+      throw error;
     }
   }
 

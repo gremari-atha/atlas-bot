@@ -140,14 +140,16 @@ export async function handleResetPassword(
   unsubscribeEmailContext: (subscriptionId: string) => Promise<void>,
   waitEventResponse: (
     eventName: string,
-    onReconnect: () => Promise<void>,
+    onReconnect: () => Promise<{ eventName: string }>,
   ) => Promise<EmailContextEvent>,
   signal?: AbortSignal,
 ) {
   let subscription: EmailContextSubscription | undefined;
+  const subscriptionIds = new Set<string>();
   let isResetPasswordSuccess = false;
   try {
     subscription = await subscribeEmailContext();
+    subscriptionIds.add(subscription.subscriptionId);
 
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (attempt > 1) {
@@ -206,6 +208,8 @@ export async function handleResetPassword(
         subscription.eventName,
         async () => {
           subscription = await subscribeEmailContext();
+          subscriptionIds.add(subscription.subscriptionId);
+          return { eventName: subscription.eventName };
         },
       );
       const resetLink = eventResponse.data;
@@ -271,8 +275,8 @@ export async function handleResetPassword(
     log("error", `error reset password: ${(error as Error).message}`);
     throw error;
   } finally {
-    if (subscription) {
-      await unsubscribeEmailContext(subscription.subscriptionId);
+    for (const subscriptionId of subscriptionIds) {
+      await unsubscribeEmailContext(subscriptionId);
     }
   }
 }

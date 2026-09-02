@@ -175,13 +175,15 @@ export async function handleNetflixMFA(
   unsubscribeEmailContext: (subscriptionId: string) => Promise<void>,
   waitEventResponse: (
     eventName: string,
-    onReconnect: () => Promise<void>,
+    onReconnect: () => Promise<{ eventName: string }>,
   ) => Promise<EmailContextEvent>,
   signal?: AbortSignal,
 ) {
   let subscription: EmailContextSubscription | undefined;
+  const subscriptionIds = new Set<string>();
   try {
     subscription = await subscribeEmailContext();
+    subscriptionIds.add(subscription.subscriptionId);
 
     await page.goto(MFA_URL, { waitUntil: "domcontentloaded" });
 
@@ -194,6 +196,8 @@ export async function handleNetflixMFA(
       subscription.eventName,
       async () => {
         subscription = await subscribeEmailContext();
+        subscriptionIds.add(subscription.subscriptionId);
+        return { eventName: subscription.eventName };
       },
     );
     const otpCode = eventResponse.data;
@@ -232,8 +236,8 @@ export async function handleNetflixMFA(
     log("error", `error mfa: ${(error as Error).message}`);
     throw error;
   } finally {
-    if (subscription) {
-      await unsubscribeEmailContext(subscription.subscriptionId);
+    for (const subscriptionId of subscriptionIds) {
+      await unsubscribeEmailContext(subscriptionId);
     }
   }
 }

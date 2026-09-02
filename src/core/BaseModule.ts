@@ -415,7 +415,7 @@ export abstract class BaseModule {
     eventName: string,
     timeout: number,
     taskId?: string,
-    onReconnect?: () => Promise<void>,
+    onReconnect?: () => Promise<{ eventName: string }>,
   ): Promise<T> {
     const signal = taskId ? this.taskManager.getTaskSignal(taskId) : undefined;
     return new Promise<T>((resolve, reject) => {
@@ -424,8 +424,9 @@ export abstract class BaseModule {
         return;
       }
 
+      let currentEventName = eventName;
       const cleanup = () => {
-        this.eventBus.off(eventName, successHandler);
+        this.eventBus.off(currentEventName, successHandler);
         this.eventBus.off("socket:status", socketStatusHandler);
         signal?.removeEventListener("abort", abortHandler);
         clearTimeout(timeoutId);
@@ -446,10 +447,17 @@ export abstract class BaseModule {
         isConnected: boolean;
       }) => {
         if (status.isConnected) {
-          this.logger.info(`Socket reconnected while waiting for ${eventName}`);
+          this.logger.info(
+            `Socket reconnected while waiting for ${currentEventName}`,
+          );
           if (onReconnect) {
             try {
-              await onReconnect();
+              const replacement = await onReconnect();
+              if (replacement.eventName !== currentEventName) {
+                this.eventBus.off(currentEventName, successHandler);
+                currentEventName = replacement.eventName;
+                this.eventBus.once(currentEventName, successHandler);
+              }
             } catch (error) {
               this.logger.error(
                 `Failed to restore subscription for ${eventName}: ${error instanceof Error ? error.message : String(error)}`,
@@ -465,7 +473,7 @@ export abstract class BaseModule {
         }
       };
 
-      this.eventBus.once(eventName, successHandler);
+      this.eventBus.once(currentEventName, successHandler);
       this.eventBus.on("socket:status", socketStatusHandler);
       signal?.addEventListener("abort", abortHandler, { once: true });
 

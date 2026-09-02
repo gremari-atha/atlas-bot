@@ -14,6 +14,11 @@ services:
     init: true
     # Memperbesar ukuran shared memory agar Chrome stabil dan tidak crash saat memuat halaman web berat
     shm_size: '1gb'
+    environment:
+      ATLAS_REMOTE_DESKTOP_ENABLED: "${ATLAS_REMOTE_DESKTOP_ENABLED:-false}"
+      ATLAS_REMOTE_DESKTOP_PASSWORD: "${ATLAS_REMOTE_DESKTOP_PASSWORD:-}"
+    ports:
+      - "127.0.0.1:${ATLAS_NOVNC_PORT:-6080}:6080"
     logging:
       driver: json-file
       options:

@@ -7,6 +7,7 @@ export interface DispatchTaskData {
   taskId: string;
   executionId?: string;
   module?: string;
+  moduleInstanceId?: string;
   type?: string;
   executeAt?: string;
   payload: Record<string, unknown>;

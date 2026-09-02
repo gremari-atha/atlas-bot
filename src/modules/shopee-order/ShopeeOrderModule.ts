@@ -127,13 +127,34 @@ export class ShopeeOrderModule extends BaseModule {
       CREATE INDEX IF NOT EXISTS idx_orders_task_id ON orders(taskId);
     `);
 
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS shopee_chat (
-        username TEXT NOT NULL,
-        lastChat DATETIME DEFAULT CURRENT_TIMESTAMP,
-        PRIMARY KEY (username)
-      );
-    `);
+    const chatColumns = this.db.all<{ name: string }>(
+      "PRAGMA table_info(shopee_chat)",
+    );
+    if (
+      chatColumns.length > 0 &&
+      !chatColumns.some(({ name }) => name === "module_instance_id")
+    ) {
+      this.db.transaction(() => {
+        this.db.exec(`
+          DROP TABLE shopee_chat;
+          CREATE TABLE shopee_chat (
+            module_instance_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            lastChat DATETIME DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (module_instance_id, username)
+          );
+        `);
+      });
+    } else {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS shopee_chat (
+          module_instance_id TEXT NOT NULL,
+          username TEXT NOT NULL,
+          lastChat DATETIME DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (module_instance_id, username)
+        );
+      `);
+    }
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS shopee_follow_up_checkpoint (
@@ -747,9 +768,9 @@ export class ShopeeOrderModule extends BaseModule {
         if (messageToSend?.length) {
           for (const chat of newChat) {
             signal.throwIfAborted();
-            if (canSendAutoReply(this.db, chat.username)) {
+            if (canSendAutoReply(this.db, this.instanceId, chat.username)) {
               await replyNewChat(chatPage, chat.locator, messageToSend);
-              saveOrUpdateLastChat(this.db, chat.username);
+              saveOrUpdateLastChat(this.db, this.instanceId, chat.username);
               this.logger.info(
                 `Auto reply successfully sent to ${chat.username}`,
               );

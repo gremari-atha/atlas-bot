@@ -30,11 +30,17 @@ WORKDIR /app
 ENV NODE_ENV=production
 
 # Install system dependencies:
-# - xvfb: virtual framebuffer for headed Chrome
+# - xvfb/openbox: shared graphical desktop for headed Chrome
+# - x11vnc/noVNC/websockify: localhost-only browser-based remote management
 # - dbus-x11: dbus support for Chrome stability
 # - fonts-noto-color-emoji & fonts-freefont-ttf: fonts for correct web page rendering
 RUN apt-get update && apt-get install -y \
     xvfb \
+    openbox \
+    x11vnc \
+    novnc \
+    websockify \
+    x11-utils \
     dbus-x11 \
     fonts-noto-color-emoji \
     fonts-freefont-ttf \

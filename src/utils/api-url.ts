@@ -24,5 +24,9 @@ export function validateApiUrl(urlStr: string): string {
     );
   }
 
+  if (!url.pathname.endsWith("/")) {
+    url.pathname = `${url.pathname}/`;
+  }
+
   return url.href;
 }

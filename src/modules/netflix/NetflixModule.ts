@@ -288,7 +288,7 @@ export class NetflixModule extends BaseModule {
     expectedExtractMethod: "OTP_EXTRACT" | "NETFLIX_URL_EXTRACT",
     timeout: number,
     taskId?: string,
-    onReconnect?: () => Promise<void>,
+    onReconnect?: () => Promise<{ eventName: string }>,
   ): Promise<EmailContextEvent> {
     const startTime = Date.now();
     while (Date.now() - startTime < timeout) {

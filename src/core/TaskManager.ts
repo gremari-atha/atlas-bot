@@ -14,7 +14,6 @@ import type {
 import type { Task, TaskInput, TaskSource } from "../types/task.type.js";
 import {
   closeGlobalBrowser,
-  configureBrowserLaunchOptions,
   getBrowserManagerStatus,
   isBrowserDisconnectError,
   onBrowserDisconnect,
@@ -31,6 +30,7 @@ import type { Logger } from "./Logger.js";
 interface RegisteredModule {
   instance: BaseModule;
   moduleName: string;
+  state: "active" | "stopping" | "stopped";
 }
 
 type LifecycleState =
@@ -129,7 +129,7 @@ export class TaskManager {
     instance: BaseModule,
     moduleName: string,
   ): void {
-    this.modules.set(instanceId, { instance, moduleName });
+    this.modules.set(instanceId, { instance, moduleName, state: "active" });
     this.registerModuleLoops(instanceId, instance);
     this.logger.info(`Module registered: ${instanceId} (${moduleName})`);
   }
@@ -147,7 +147,8 @@ export class TaskManager {
    * Get registered module by instance id
    */
   getModule(instanceId: string): BaseModule | undefined {
-    return this.modules.get(instanceId)?.instance;
+    const registered = this.modules.get(instanceId);
+    return registered?.state === "active" ? registered.instance : undefined;
   }
 
   /**
@@ -161,24 +162,40 @@ export class TaskManager {
     moduleName: string,
   ): { instanceId: string; instance: BaseModule } | undefined {
     for (const [instanceId, registered] of this.modules) {
-      if (registered.moduleName === moduleName) {
+      if (
+        registered.moduleName === moduleName &&
+        registered.state === "active"
+      ) {
         return { instanceId, instance: registered.instance };
       }
     }
     return undefined;
   }
 
-  resolveModuleInstanceId(moduleName: string): string | undefined {
-    if (this.lifecycleState === "RELOADING") {
-      const targets =
-        this.reloadTargetConfig?.modules.filter(
-          ({ module, enabled }) => module === moduleName && enabled !== false,
-        ) ?? [];
-      return targets.length > 0 ? `__reload__:${targets[0].name}` : undefined;
+  resolveModuleInstanceId(
+    moduleName: string,
+    requestedInstanceId?: string,
+  ): string | undefined {
+    const config =
+      this.lifecycleState === "RELOADING"
+        ? this.reloadTargetConfig
+        : this.config;
+    const targets =
+      config?.modules.filter(
+        ({ module, enabled }) => module === moduleName && enabled !== false,
+      ) ?? [];
+    if (requestedInstanceId) {
+      const target = targets.find(({ name }) => name === requestedInstanceId);
+      if (!target) return undefined;
+      return this.lifecycleState === "RELOADING"
+        ? `__reload__:${target.name}`
+        : target.name;
     }
-    return this.config.modules.find(
-      ({ module, enabled }) => module === moduleName && enabled !== false,
-    )?.name;
+    if (targets.length !== 1) return undefined;
+    if (this.lifecycleState === "RELOADING") {
+      return `__reload__:${targets[0].name}`;
+    }
+    return targets[0].name;
   }
 
   /**
@@ -455,6 +472,10 @@ export class TaskManager {
   async requestModuleStop(instanceId: string, reason: string): Promise<void> {
     this.logger.warn(`Module ${instanceId} requested stop: ${reason}`);
 
+    const registered = this.modules.get(instanceId);
+    if (registered?.state !== "active") return;
+    registered.state = "stopping";
+
     // 1. Stop named loops for this module.
     for (const loop of this.loops.values()) {
       if (loop.moduleInstanceId !== instanceId) continue;
@@ -484,15 +505,14 @@ export class TaskManager {
     await this.abortAndDrainTasks(`Module stopped: ${reason}`, instanceId);
 
     // 4. Stop the module
-    const registered = this.modules.get(instanceId);
-    if (registered) {
-      try {
-        await registered.instance.stop();
-      } catch (err) {
-        this.logger.error(
-          `Error stopping module ${instanceId}: ${err instanceof Error ? err.message : "Unknown error"}`,
-        );
-      }
+    try {
+      await registered.instance.stop();
+    } catch (err) {
+      this.logger.error(
+        `Error stopping module ${instanceId}: ${err instanceof Error ? err.message : "Unknown error"}`,
+      );
+    } finally {
+      registered.state = "stopped";
     }
   }
 
@@ -1421,6 +1441,10 @@ export class TaskManager {
 
     this.logger.info("Updating configuration and hot-reloading modules...");
     const previousConfig = this.config;
+    const previousApiBaseUrl = this.apiBaseUrl;
+    const previousAuthCredentials = this.authCredentials;
+    const nextApiBaseUrl = newConfig.app.api_url;
+    const nextAuthCredentials = { apiKey: newConfig.api.api_key };
     this.assertPendingTaskInstancesRemainConfigured(previousConfig, newConfig);
     if (this.lifecycleState !== "ACTIVE") {
       throw new Error(
@@ -1449,17 +1473,25 @@ export class TaskManager {
       }
 
       try {
-        configureBrowserLaunchOptions({ headless: newConfig.app.headless });
-        await this.installModuleSet(newConfig);
+        await this.installModuleSet(
+          newConfig,
+          nextApiBaseUrl,
+          nextAuthCredentials,
+        );
+        this.apiBaseUrl = nextApiBaseUrl;
+        this.authCredentials = nextAuthCredentials;
       } catch (error) {
         this.logger.error(
           `Configuration reload failed, restoring previous modules: ${error instanceof Error ? error.message : String(error)}`,
         );
         try {
-          configureBrowserLaunchOptions({
-            headless: previousConfig.app.headless,
-          });
-          await this.installModuleSet(previousConfig);
+          await this.installModuleSet(
+            previousConfig,
+            previousApiBaseUrl,
+            previousAuthCredentials,
+          );
+          this.apiBaseUrl = previousApiBaseUrl;
+          this.authCredentials = previousAuthCredentials;
         } catch (rollbackError) {
           throw new AggregateError(
             [error, rollbackError],
@@ -1509,7 +1541,11 @@ export class TaskManager {
     }
   }
 
-  private async installModuleSet(config: AppConfig): Promise<void> {
+  private async installModuleSet(
+    config: AppConfig,
+    apiBaseUrl = this.apiBaseUrl,
+    authCredentials = this.authCredentials,
+  ): Promise<void> {
     const staged: Array<{
       instanceId: string;
       instance: BaseModule;
@@ -1529,8 +1565,8 @@ export class TaskManager {
             logger: this.logger,
             eventBus: this.eventBus,
             taskManager: this,
-            apiBaseUrl: this.apiBaseUrl,
-            authCredentials: this.authCredentials,
+            apiBaseUrl,
+            authCredentials,
           },
           moduleConfig.name,
           moduleConfig,
