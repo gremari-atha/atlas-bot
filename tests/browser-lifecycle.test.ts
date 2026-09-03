@@ -55,6 +55,31 @@ test("browser launch always remains headed", async () => {
   await manager.getBrowser({ headless: true });
 
   assert.equal(receivedOptions?.headless, false);
+  assert.deepEqual(receivedOptions?.ignoreDefaultArgs, [
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-dev-shm-usage",
+  ]);
+});
+
+test("browser launch preserves configured ignored arguments", async () => {
+  let receivedOptions: LaunchOptions | undefined;
+  const browser = new FakeBrowser();
+  const manager = new BrowserProcessManager(async (options) => {
+    receivedOptions = options;
+    return browser as unknown as Browser;
+  });
+
+  await manager.getBrowser({ ignoreDefaultArgs: ["--custom-default-arg"] });
+
+  assert.deepEqual(receivedOptions?.ignoreDefaultArgs, [
+    "--custom-default-arg",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-dev-shm-usage",
+  ]);
 });
 
 test("a stale browser disconnect cannot clear the active generation", async () => {

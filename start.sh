@@ -28,6 +28,7 @@ if ! xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
 fi
 
 openbox --display "$DISPLAY" >/tmp/openbox.log 2>&1 &
+tint2 >/tmp/tint2.log 2>&1 &
 
 if [ "$REMOTE_DESKTOP_ENABLED" = "true" ]; then
   if [ -z "${ATLAS_REMOTE_DESKTOP_PASSWORD:-}" ]; then

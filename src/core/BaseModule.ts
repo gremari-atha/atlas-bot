@@ -3,7 +3,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { BrowserContext } from "playwright";
+import type { BrowserContext, Page } from "playwright";
 import type { ModuleConfig } from "../types/config.type.js";
 import type { EmailContextSubscription } from "../types/connector.type.js";
 import type {
@@ -155,6 +155,27 @@ export abstract class BaseModule {
       if (this.browserContextPromises.get(contextName) === creation) {
         this.browserContextPromises.delete(contextName);
       }
+    }
+  }
+
+  protected async bringPageToFront(
+    page: Page,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    if (page.isClosed()) return;
+    await page.bringToFront();
+    signal?.throwIfAborted();
+  }
+
+  private async bringLatestPageToFront(task: Task): Promise<void> {
+    const contexts = Array.from(this.browserContexts.values()).reverse();
+    for (const context of contexts) {
+      const pages = context.pages().reverse();
+      const page = pages.find((candidate) => !candidate.isClosed());
+      if (!page) continue;
+      await this.bringPageToFront(page, task.signal);
+      return;
     }
   }
 
@@ -759,6 +780,7 @@ export abstract class BaseModule {
       );
     }
 
+    await this.bringLatestPageToFront(task);
     await (method as (task: Task) => Promise<void>).call(this, task);
   }
 }

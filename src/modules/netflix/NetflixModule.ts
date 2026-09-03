@@ -125,6 +125,7 @@ export class NetflixModule extends BaseModule {
 
     try {
       page = await context.newPage();
+      await this.bringPageToFront(page, task.signal);
       // 1. Auth Check
       await page.goto(CHANGE_PASSWORD_URL, { waitUntil: "domcontentloaded" });
       this.logger.info("Cek status login Netflix");

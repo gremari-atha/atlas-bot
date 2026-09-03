@@ -36,7 +36,8 @@ password.
 
 ## Desktop Usage
 
-- Use `Alt+Tab` or the Openbox desktop menu to switch Chrome windows.
+- Use the tint2 taskbar at the bottom of the desktop to select Chrome windows.
+- Use `Alt+Tab` or the Openbox desktop menu as alternative window selectors.
 - Use Chrome's tab strip to select pages within a window.
 - All Playwright browser contexts share this one desktop.
 - Disconnect the viewer after manual intervention is complete.

@@ -21,6 +21,30 @@ const DEFAULT_LAUNCH_OPTIONS: LaunchOptions = {
   ],
 };
 
+const RESTORED_CHROME_DEFAULT_ARGS = [
+  "--disable-background-timer-throttling",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
+  "--disable-dev-shm-usage",
+];
+
+function mergeLaunchOptions(
+  defaults: LaunchOptions,
+  configured: LaunchOptions = {},
+): LaunchOptions {
+  const configuredIgnoredArgs = Array.isArray(configured.ignoreDefaultArgs)
+    ? configured.ignoreDefaultArgs
+    : [];
+  return {
+    ...defaults,
+    ...configured,
+    headless: false,
+    ignoreDefaultArgs: Array.from(
+      new Set([...configuredIgnoredArgs, ...RESTORED_CHROME_DEFAULT_ARGS]),
+    ),
+  };
+}
+
 type BrowserCallback = () => void;
 type BrowserLauncher = (options: LaunchOptions) => Promise<Browser>;
 
@@ -65,11 +89,10 @@ export class BrowserProcessManager {
     if (this.launchPromise) return this.launchPromise;
 
     const lifecycleGeneration = this.lifecycleGeneration;
-    const mergedOptions: LaunchOptions = {
-      ...DEFAULT_LAUNCH_OPTIONS,
-      ...this.launchOptions,
-      headless: false,
-    };
+    const mergedOptions = mergeLaunchOptions(
+      DEFAULT_LAUNCH_OPTIONS,
+      this.launchOptions,
+    );
 
     const launch = (async () => {
       const delay = Math.max(0, this.nextLaunchAt - Date.now());
@@ -202,11 +225,7 @@ export class BrowserProcessManager {
 const browserManager = new BrowserProcessManager();
 
 export async function launchBrowser(options?: LaunchOptions): Promise<Browser> {
-  return chromium.launch({
-    ...DEFAULT_LAUNCH_OPTIONS,
-    ...options,
-    headless: false,
-  });
+  return chromium.launch(mergeLaunchOptions(DEFAULT_LAUNCH_OPTIONS, options));
 }
 
 export async function createContext(

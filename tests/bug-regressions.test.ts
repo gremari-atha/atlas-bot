@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { BrowserContext, Page } from "playwright";
 import { BaseModule } from "../src/core/BaseModule.js";
 import { Database } from "../src/core/Database.js";
 import { EventBus } from "../src/core/EventBus.js";
@@ -44,6 +45,8 @@ function config(modules = [{ module: "test", name: "module-a" }]): AppConfig {
 
 class RegressionModule extends BaseModule {
   calls = 0;
+  focusedBeforeCall = false;
+  focusState: (() => boolean) | undefined;
 
   async setupSchema(): Promise<void> {}
   async init(): Promise<void> {
@@ -54,6 +57,9 @@ class RegressionModule extends BaseModule {
   }
   async processTask(_task: Task): Promise<void> {
     this.calls++;
+  }
+  async focusedTask(_task: Task): Promise<void> {
+    this.focusedBeforeCall = this.focusState?.() ?? false;
   }
   waitForEvent<T>(
     eventName: string,
@@ -137,6 +143,47 @@ test("self-stopped modules cannot execute later queued tasks", async () => {
     );
   } finally {
     await harness.manager.stop();
+    harness.cleanup();
+  }
+});
+
+test("task execution focuses the latest live page first", async () => {
+  const harness = createHarness();
+  let focused = false;
+  const closedPage = {
+    isClosed: () => true,
+  } as unknown as Page;
+  const livePage = {
+    isClosed: () => false,
+    bringToFront: async () => {
+      focused = true;
+    },
+  } as unknown as Page;
+  const context = {
+    pages: () => [closedPage, livePage],
+  } as unknown as BrowserContext;
+  try {
+    harness.module.focusState = () => focused;
+    harness.module.setBrowserContext(context);
+    const task = {
+      id: "focus-task",
+      moduleInstanceId: "module-a",
+      type: "focusedTask",
+      source: "INTERNAL",
+      payload: {},
+      status: "RUNNING",
+      executeAt: new Date(),
+      createdAt: new Date(),
+      maxRetries: 0,
+      retryCount: 0,
+      signal: new AbortController().signal,
+    } as Task;
+
+    await harness.module.executeTaskMethod(task);
+
+    assert.equal(focused, true);
+    assert.equal(harness.module.focusedBeforeCall, true);
+  } finally {
     harness.cleanup();
   }
 });

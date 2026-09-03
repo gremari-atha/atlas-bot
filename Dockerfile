@@ -30,13 +30,14 @@ WORKDIR /app
 ENV NODE_ENV=production
 
 # Install system dependencies:
-# - xvfb/openbox: shared graphical desktop for headed Chrome
+# - xvfb/openbox/tint2: shared graphical desktop and window taskbar for headed Chrome
 # - x11vnc/noVNC/websockify: localhost-only browser-based remote management
 # - dbus-x11: dbus support for Chrome stability
 # - fonts-noto-color-emoji & fonts-freefont-ttf: fonts for correct web page rendering
 RUN apt-get update && apt-get install -y \
     xvfb \
     openbox \
+    tint2 \
     x11vnc \
     novnc \
     websockify \
