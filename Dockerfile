@@ -55,10 +55,12 @@ RUN mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-COPY start.sh ./start.sh
 
 # Install the Chrome version matching the application's locked Playwright CLI.
 RUN ./node_modules/.bin/playwright install --with-deps chrome
+
+COPY start.sh ./start.sh
+COPY tint2rc ./tint2rc
 
 # Create necessary runtime directories and set ownership to 'node' non-root user
 RUN mkdir -p /app/storage /app/logs /app/session_data && \

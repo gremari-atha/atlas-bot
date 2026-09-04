@@ -27,8 +27,14 @@ if ! xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
   exit 1
 fi
 
-openbox --display "$DISPLAY" >/tmp/openbox.log 2>&1 &
-tint2 >/tmp/tint2.log 2>&1 &
+openbox >/tmp/openbox.log 2>&1 &
+for _ in $(seq 1 50); do
+  if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id"; then
+    break
+  fi
+  sleep 0.1
+done
+tint2 -c /app/tint2rc >/tmp/tint2.log 2>&1 &
 
 if [ "$REMOTE_DESKTOP_ENABLED" = "true" ]; then
   if [ -z "${ATLAS_REMOTE_DESKTOP_PASSWORD:-}" ]; then

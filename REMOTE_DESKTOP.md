@@ -36,7 +36,9 @@ password.
 
 ## Desktop Usage
 
-- Use the tint2 taskbar at the bottom of the desktop to select Chrome windows.
+- Move the pointer to the bottom edge to reveal the auto-hidden tint2 taskbar.
+- Each Chrome window appears as a separate taskbar button, including windows on
+  other Openbox desktops.
 - Use `Alt+Tab` or the Openbox desktop menu as alternative window selectors.
 - Use Chrome's tab strip to select pages within a window.
 - All Playwright browser contexts share this one desktop.

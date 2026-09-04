@@ -1,0 +1,37 @@
+# Minimal window switcher for the shared Atlas Bot desktop.
+panel_monitor = all
+panel_position = bottom center horizontal
+panel_size = 100% 32
+panel_layer = top
+panel_shrink = 0
+panel_items = T
+strut_policy = none
+
+autohide = 1
+autohide_show_timeout = 0.2
+autohide_hide_timeout = 0.5
+autohide_height = 2
+
+taskbar_mode = multi_desktop
+taskbar_hide_if_empty = 1
+taskbar_padding = 4 2 4
+
+task_icon = 1
+task_text = 1
+task_centered = 0
+task_maximum_size = 320 28
+task_padding = 4 2 4
+task_font = Sans 10
+task_font_color = #ffffff 100
+task_background_id = 0
+task_active_background_id = 0
+task_iconified_background_id = 0
+task_urgent_background_id = 0
+
+mouse_left = toggle_iconify
+mouse_middle = close
+mouse_right = toggle
+
+background_color = #20242b 92
+border_color = #4b5563 100
+border_width = 0
