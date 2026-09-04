@@ -263,11 +263,6 @@ export class ShopeeOrderModule extends BaseModule {
               {
                 instanceId: this.instanceId,
               },
-              {
-                level: "ERROR",
-                context: "ShopeeLogin",
-                customMessage: `‼️ Shopee ${this.instanceId} pada bot akan dihentikan.\nTerjadi kegagalan saat login: ${(error as Error).message}`,
-              },
             );
             throw error;
           }
@@ -283,11 +278,6 @@ export class ShopeeOrderModule extends BaseModule {
               `Module akan dihentikan karena Shopee Gagal Verify login: ${(error as Error).message}`,
               {
                 instanceId: this.instanceId,
-              },
-              {
-                level: "ERROR",
-                context: "ShopeeLogin",
-                customMessage: `‼️ Shopee ${this.instanceId} pada bot akan dihentikan.\nTerjadi kegagalan saat Verify login: ${(error as Error).message}`,
               },
             );
             throw error;
@@ -592,11 +582,6 @@ export class ShopeeOrderModule extends BaseModule {
             this.logger.warn(
               `${orderId}: Jasa kirim toko tidak terdeteksi, silahkan chat CS shopee untuk pengiriman`,
               { instanceId: this.instanceId },
-              {
-                level: "NEED_ACTION",
-                context: "ShopeeProcessOrder",
-                customMessage: `⚠️ Jasa kirim toko tidak terdeteksi, silahkan chat CS shopee untuk pengiriman.\n\nProses order berhasil, perlu langkah manual untuk menyelesaikan pesananmu.\n\nOrder Id: ${orderId}\nUrl: ${orderUrl}`,
-              },
             );
           }
 
@@ -642,11 +627,6 @@ export class ShopeeOrderModule extends BaseModule {
       this.logger.error(
         `${orderId}: Gagal memproses pesanan: ${primaryError.message}`,
         { instanceId: this.instanceId },
-        {
-          level: "ERROR",
-          context: "ShopeeProcessOrder",
-          customMessage: `‼️ Gagal Memproses Pesanan Shopee: ${primaryError.message}\n\nUrl Order: ${orderUrl}`,
-        },
       );
 
       if (

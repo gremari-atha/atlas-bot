@@ -13,11 +13,7 @@ import {
 import DailyRotateFile from "winston-daily-rotate-file";
 import * as colors from "yoctocolors";
 import type { LoggerConfig } from "../types/config.type.js";
-import type {
-  LogContext,
-  LogLevel,
-  LogToDbOptions,
-} from "../types/logger.type.js";
+import type { LogContext, LogLevel } from "../types/logger.type.js";
 import { getProjectRoot } from "../utils/path.js";
 import { type AuthCredentials, authHeaders } from "./auth.js";
 import type { EventBus } from "./EventBus.js";
@@ -140,44 +136,23 @@ export class Logger {
     this.botName = botName;
   }
 
-  debug(
-    message: string,
-    context?: LogContext,
-    logToDbOptions?: LogToDbOptions,
-  ): void {
-    this.log("debug", message, context, logToDbOptions);
+  debug(message: string, context?: LogContext): void {
+    this.log("debug", message, context);
   }
 
-  info(
-    message: string,
-    context?: LogContext,
-    logToDbOptions?: LogToDbOptions,
-  ): void {
-    this.log("info", message, context, logToDbOptions);
+  info(message: string, context?: LogContext): void {
+    this.log("info", message, context);
   }
 
-  warn(
-    message: string,
-    context?: LogContext,
-    logToDbOptions?: LogToDbOptions,
-  ): void {
-    this.log("warn", message, context, logToDbOptions);
+  warn(message: string, context?: LogContext): void {
+    this.log("warn", message, context);
   }
 
-  error(
-    message: string,
-    context?: LogContext,
-    logToDbOptions?: LogToDbOptions,
-  ): void {
-    this.log("error", message, context, logToDbOptions);
+  error(message: string, context?: LogContext): void {
+    this.log("error", message, context);
   }
 
-  log(
-    level: LogLevel,
-    message: string,
-    context?: LogContext,
-    _logToDbOptions?: LogToDbOptions,
-  ): void {
+  log(level: LogLevel, message: string, context?: LogContext): void {
     const instanceId = context?.instanceId || this.instanceId;
 
     this.winston.log({

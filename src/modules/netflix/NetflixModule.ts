@@ -180,8 +180,8 @@ export class NetflixModule extends BaseModule {
               email: email,
               newPassword,
             },
-            (level, message, context, logToDb) => {
-              this.logger.log(level, message, context, logToDb);
+            (level, message, context) => {
+              this.logger.log(level, message, context);
             },
             task.signal,
           );
@@ -246,8 +246,8 @@ export class NetflixModule extends BaseModule {
           email: email,
           newPassword,
         },
-        (level, message, context, logToDb) => {
-          this.logger.log(level, message, context, logToDb);
+        (level, message, context) => {
+          this.logger.log(level, message, context);
         },
         task.signal,
       );
@@ -255,11 +255,6 @@ export class NetflixModule extends BaseModule {
       this.logger.error(
         `Failed to reset netflix password for ${email}: ${error instanceof Error ? error.message : String(error)}`,
         { instanceId: this.instanceId },
-        {
-          level: "NEED_ACTION",
-          context: "ResetNetflixPassword",
-          customMessage: `‼️ Gagal reset password netflix pada email ${email}\n[${error instanceof Error ? error.message : String(error)}]\n\nSilahkan lakukan reset manual.`,
-        },
       );
       throw error;
     } finally {

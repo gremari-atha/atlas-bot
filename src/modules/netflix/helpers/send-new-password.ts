@@ -1,9 +1,5 @@
 import type { AuthCredentials } from "../../../core/auth.js";
-import type {
-  LogContext,
-  LogLevel,
-  LogToDbOptions,
-} from "../../../types/logger.type.js";
+import type { LogContext, LogLevel } from "../../../types/logger.type.js";
 import { updateNetflixAccountStatus } from "../api.js";
 
 interface ServerInfo {
@@ -25,7 +21,6 @@ export async function sendNewPasswordToServer(
     level: LogLevel,
     message: string,
     context?: LogContext,
-    logToDbOptions?: LogToDbOptions,
   ) => void,
   signal?: AbortSignal,
 ) {
@@ -46,11 +41,6 @@ export async function sendNewPasswordToServer(
       `Berhasil reset password Netflix pada ${payload.email} tapi gagal update data app: ${error instanceof Error ? error.message : String(error)}`,
       {
         instanceId: serverInfo.instanceId,
-      },
-      {
-        level: "NEED_ACTION",
-        context: "ResetNetflixPassword",
-        customMessage: `Berhasil reset password netflix tetapi gagal update data di app [${error instanceof Error ? error.message : String(error)}]. Silahkan clear dan ubah password manual pada email ${payload.email}.`,
       },
     );
     throw error;
