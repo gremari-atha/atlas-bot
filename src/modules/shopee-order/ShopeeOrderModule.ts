@@ -19,7 +19,6 @@ import {
   generateAccountTransaction,
 } from "./api.js";
 import {
-  DEFAULT_TIMEOUT_MS,
   MAX_RETRY_ATTEMPT,
   ORDER_DETAIL_URL,
   ORDER_LIST_URL,
@@ -33,6 +32,7 @@ import {
   NoProductBindError,
   TransactionExistNoAccountError,
 } from "./errors.js";
+import { createShopeePage } from "./helpers/browser.helper.js";
 import {
   ensureShopeeChatboxInAllBuyer,
   getAllNewChat,
@@ -53,7 +53,6 @@ import {
   saveOrUpdateLastChat,
   updateOrderStatus,
 } from "./helpers/db.helper.js";
-import { selectLanguage } from "./helpers/language-selector.helper.js";
 import { handleLogin, handleVerify } from "./helpers/login.helper.js";
 import {
   checkOrderState,
@@ -81,7 +80,6 @@ export class ShopeeOrderModule extends BaseModule {
   private moduleConfig: ShopeeOrderConfig;
   private orderPage: Page | null = null;
   private chatPage: Page | null = null;
-  private isLanguageSelected: boolean = false;
 
   constructor(
     deps: ModuleDependencies,
@@ -225,8 +223,7 @@ export class ShopeeOrderModule extends BaseModule {
       if (!this.orderPage || this.orderPage.isClosed()) {
         const context = await this.getOrCreateContext("shopee");
         signal.throwIfAborted();
-        this.orderPage = await context.newPage();
-        this.orderPage.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
+        this.orderPage = await createShopeePage(context);
       }
       const orderPage = this.orderPage;
       const abortHandler = () => {
@@ -239,10 +236,6 @@ export class ShopeeOrderModule extends BaseModule {
           await orderPage.goto(ORDER_LIST_URL, {
             waitUntil: "domcontentloaded",
           });
-          if (!this.isLanguageSelected) {
-            await selectLanguage(orderPage);
-            this.isLanguageSelected = true;
-          }
         }
 
         // Check if on login this.loopPage
@@ -388,9 +381,8 @@ export class ShopeeOrderModule extends BaseModule {
       task.signal.throwIfAborted();
       const context = await this.getOrCreateContext("shopee");
       task.signal.throwIfAborted();
-      page = await context.newPage();
+      page = await createShopeePage(context);
       task.signal.throwIfAborted();
-      page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
       abortHandler = () => {
         if (page && !page.isClosed()) {
           void page.close().catch(() => {});
@@ -673,9 +665,8 @@ export class ShopeeOrderModule extends BaseModule {
       task.signal.throwIfAborted();
       const context = await this.getOrCreateContext("shopee");
       task.signal.throwIfAborted();
-      page = await context.newPage();
+      page = await createShopeePage(context);
       task.signal.throwIfAborted();
-      page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
       abortHandler = () => {
         if (page && !page.isClosed()) {
           void page.close().catch(() => {});
@@ -725,8 +716,7 @@ export class ShopeeOrderModule extends BaseModule {
     if (!this.chatPage || this.chatPage.isClosed()) {
       const context = await this.getOrCreateContext("shopee");
       signal.throwIfAborted();
-      this.chatPage = await context.newPage();
-      this.chatPage.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
+      this.chatPage = await createShopeePage(context);
     }
     const chatPage = this.chatPage;
     const abortHandler = () => {

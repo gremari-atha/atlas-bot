@@ -71,6 +71,20 @@ env -u DISPLAY node --import tsx scripts/check-headless.mts
 
 The last command requires installed Chrome and uses only a local HTTP fixture.
 It does not start the bot, connect to Shopee/Netflix, or use stored sessions.
+
+To also run Chrome-backed regression tests for the Shopee language modal using
+offline HTML fixtures:
+
+```bash
+env -u DISPLAY ATLAS_BROWSER_TESTS=1 npm test
+```
+
+Without this flag, the browser-specific tests are skipped; other tests still run.
+The language handler uses dialog role/title and exact button text, not generated
+CSS classes. It is registered on every owned Shopee page and dismisses a matching
+modal before Playwright actions; it is not a background polling loop and does not
+run while the page is idle without actions.
+
 Workload/performance testing on the real server is manual, after release:
 
 1. Check your normal order/chat/follow-up/login/MFA/password workflows.
