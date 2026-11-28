@@ -3,7 +3,9 @@ import type { Locator, Page } from "playwright";
 export const getLanguageSelectionModal = (page: Page) =>
   page
     .getByRole("dialog")
-    .filter({ has: page.getByText("Select Your Language", { exact: true }) })
+    .filter({
+      has: page.getByText(/^(Select Your Language|Pilih bahasa Anda)$/i),
+    })
     .filter({
       has: page.getByRole("button", { name: "Bahasa Indonesia", exact: true }),
     });

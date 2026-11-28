@@ -188,3 +188,22 @@ test("a registered handler cannot resume an action while the modal remains visib
     await context.close();
   }
 });
+
+test("language handler recognizes the live Indonesian modal title", {
+  skip: !browserTests,
+}, async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await createShopeePage(context);
+    page.setDefaultTimeout(1000);
+    await page.setContent("<button>Continue</button>");
+    await showModal(
+      page,
+      modalHtml.replace("Select Your Language", "Pilih bahasa Anda"),
+    );
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    assert.equal(await page.getByRole("dialog").count(), 0);
+  } finally {
+    await context.close();
+  }
+});

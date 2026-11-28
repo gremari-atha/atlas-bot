@@ -80,8 +80,9 @@ env -u DISPLAY ATLAS_BROWSER_TESTS=1 npm test
 ```
 
 Without this flag, the browser-specific tests are skipped; other tests still run.
-The language handler uses dialog role/title and exact button text, not generated
-CSS classes. It is registered on every owned Shopee page and dismisses a matching
+The language handler uses dialog role, either title "Select Your Language" or
+"Pilih bahasa Anda", and the exact "Bahasa Indonesia" button, not generated CSS classes.
+It is registered on every owned Shopee page and dismisses a matching
 modal before Playwright actions; it is not a background polling loop and does not
 run while the page is idle without actions.
 
