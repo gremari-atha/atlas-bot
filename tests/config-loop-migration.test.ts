@@ -78,7 +78,7 @@ password = "password"
   }
 });
 
-test("headless configuration is rejected because browsers are always headed", () => {
+test("headless configuration is rejected because browsers are always headless", () => {
   const directory = mkdtempSync(join(tmpdir(), "atlas-bot-config-migration-"));
   const configPath = join(directory, "config.toml");
   writeFileSync(
@@ -100,7 +100,7 @@ level = "error"
   try {
     assert.throws(
       () => new ConfigLoader(configPath).load(),
-      /headless.*no longer supported/,
+      /headless.*no longer supported.*always runs with a headless browser/,
     );
   } finally {
     rmSync(directory, { recursive: true, force: true });

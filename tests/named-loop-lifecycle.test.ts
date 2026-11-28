@@ -204,6 +204,34 @@ test("a synchronous loop error is cleaned up and scheduled again", async () => {
   }
 });
 
+test("discovery and chat loops continue while the concurrent task slot is full", async () => {
+  const harness = createHarness(1);
+  try {
+    await harness.module.init();
+    await harness.manager.start();
+    await startBlockingTask(harness);
+    const before = { ...harness.module.starts };
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    assert.ok(harness.module.starts.first > before.first);
+    assert.ok(harness.module.starts.second > before.second);
+    assert.equal(harness.module.maximum.first, 1);
+    assert.equal(harness.module.maximum.second, 1);
+    const loops = harness.manager.getStatus().loops;
+    assert.equal(loops.find(({ name }) => name === "first")?.intervalMs, 120);
+    assert.equal(loops.find(({ name }) => name === "second")?.intervalMs, 100);
+    assert.equal(
+      harness.db.get<{ status: string }>(
+        "SELECT status FROM sys_tasks WHERE id = 'pending-task'",
+      )?.status,
+      "PENDING",
+    );
+  } finally {
+    harness.module.releaseTask?.();
+    await harness.manager.stop();
+    harness.cleanup();
+  }
+});
+
 test("standby waits for active tasks and preserves pending tasks", async () => {
   const harness = createHarness(1);
   try {

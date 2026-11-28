@@ -389,7 +389,7 @@ export class ShopeeOrderModule extends BaseModule {
       const context = await this.getOrCreateContext("shopee");
       task.signal.throwIfAborted();
       page = await context.newPage();
-      await this.bringPageToFront(page, task.signal);
+      task.signal.throwIfAborted();
       page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
       abortHandler = () => {
         if (page && !page.isClosed()) {
@@ -674,7 +674,7 @@ export class ShopeeOrderModule extends BaseModule {
       const context = await this.getOrCreateContext("shopee");
       task.signal.throwIfAborted();
       page = await context.newPage();
-      await this.bringPageToFront(page, task.signal);
+      task.signal.throwIfAborted();
       page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
       abortHandler = () => {
         if (page && !page.isClosed()) {

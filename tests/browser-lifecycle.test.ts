@@ -44,7 +44,7 @@ test("concurrent browser requests share one Chromium launch", async () => {
   assert.equal(manager.getStatus().launchCount, 1);
 });
 
-test("browser launch always remains headed", async () => {
+test("browser launch always remains headless even when configured otherwise", async () => {
   let receivedOptions: LaunchOptions | undefined;
   const browser = new FakeBrowser();
   const manager = new BrowserProcessManager(async (options) => {
@@ -52,9 +52,14 @@ test("browser launch always remains headed", async () => {
     return browser as unknown as Browser;
   });
 
-  await manager.getBrowser({ headless: true });
+  await manager.getBrowser({ headless: false });
 
-  assert.equal(receivedOptions?.headless, false);
+  assert.equal(receivedOptions?.headless, true);
+  assert.equal(receivedOptions?.channel, "chrome");
+  assert.deepEqual(receivedOptions?.args, [
+    "--disable-blink-features=AutomationControlled",
+    "--disable-features=IsolateOrigins,site-per-process",
+  ]);
   assert.deepEqual(receivedOptions?.ignoreDefaultArgs, [
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",

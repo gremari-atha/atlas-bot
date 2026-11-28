@@ -31,11 +31,9 @@ export async function extractOrderIds(page: Page) {
     await orderCards
       .first()
       .waitFor({ state: "visible", timeout: MIN_WAIT_TIME_MS });
-    const allOrderCards = await orderCards.all();
-    const orderHrefs = await Promise.all(
-      allOrderCards.map(
-        async (locator) => await locator.getAttribute(ORDER_CARD_ID_ATTRIBUTE),
-      ),
+    const orderHrefs = await orderCards.evaluateAll(
+      (cards, attribute) => cards.map((card) => card.getAttribute(attribute)),
+      ORDER_CARD_ID_ATTRIBUTE,
     );
     orderIds = orderHrefs
       .map((href) => (href ? href.trim().split("/").pop() : null))

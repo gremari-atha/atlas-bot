@@ -123,7 +123,7 @@ export class ConfigLoader {
 
     if (section.headless !== undefined) {
       throw new Error(
-        "[app.headless] is no longer supported; Atlas Bot always runs with a headed browser",
+        "[app.headless] is no longer supported; Atlas Bot always runs with a headless browser",
       );
     }
 

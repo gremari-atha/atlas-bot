@@ -10,15 +10,10 @@ services:
     cpus: 2.0
     pids_limit: 250
     stop_grace_period: 12m
-    # Menggunakan init system (tini) untuk memastikan zombie process Xvfb/Chrome dibersihkan secara tepat
+    # Menggunakan init system (tini) untuk membersihkan zombie process Chrome
     init: true
     # Memperbesar ukuran shared memory agar Chrome stabil dan tidak crash saat memuat halaman web berat
     shm_size: '1gb'
-    environment:
-      ATLAS_REMOTE_DESKTOP_ENABLED: "${ATLAS_REMOTE_DESKTOP_ENABLED:-false}"
-      ATLAS_REMOTE_DESKTOP_PASSWORD: "${ATLAS_REMOTE_DESKTOP_PASSWORD:-}"
-    ports:
-      - "127.0.0.1:${ATLAS_NOVNC_PORT:-6080}:6080"
     logging:
       driver: json-file
       options:

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -64,8 +65,10 @@ class RegressionModule extends BaseModule {
   waitForEvent<T>(
     eventName: string,
     onReconnect: () => Promise<{ eventName: string }>,
+    taskId?: string,
+    timeout = 1000,
   ): Promise<T> {
-    return this.waitForSocketEvent<T>(eventName, 1000, undefined, onReconnect);
+    return this.waitForSocketEvent<T>(eventName, timeout, taskId, onReconnect);
   }
 }
 
@@ -147,7 +150,7 @@ test("self-stopped modules cannot execute later queued tasks", async () => {
   }
 });
 
-test("task execution focuses the latest live page first", async () => {
+test("headless task execution does not focus desktop pages", async () => {
   const harness = createHarness();
   let focused = false;
   const closedPage = {
@@ -181,8 +184,8 @@ test("task execution focuses the latest live page first", async () => {
 
     await harness.module.executeTaskMethod(task);
 
-    assert.equal(focused, true);
-    assert.equal(harness.module.focusedBeforeCall, true);
+    assert.equal(focused, false);
+    assert.equal(harness.module.focusedBeforeCall, false);
   } finally {
     harness.cleanup();
   }
@@ -204,6 +207,126 @@ test("socket waiters rebind to a replacement event after reconnect", async () =>
     await new Promise((resolve) => setImmediate(resolve));
     harness.eventBus.emit("new-event", "delivered");
     assert.equal(await waiter, "delivered");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+for (const outcome of ["success", "abort", "timeout"] as const) {
+  test(`socket waiter cleanup survives a late reconnect after ${outcome}`, async (t) => {
+    const harness = createHarness();
+    const controller = new AbortController();
+    t.mock.method(harness.manager, "getTaskSignal", () => controller.signal);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const clearTimer = t.mock.method(globalThis, "clearTimeout");
+    let finishReconnect!: (value: { eventName: string }) => void;
+    const reconnect = new Promise<{ eventName: string }>((resolve) => {
+      finishReconnect = resolve;
+    });
+    try {
+      const waiter = harness.module.waitForEvent<string>(
+        "old-event",
+        () => reconnect,
+        "task-1",
+      );
+      assert.equal(getEventListeners(controller.signal, "abort").length, 1);
+      const result =
+        outcome === "success"
+          ? waiter.then((value) => assert.equal(value, "delivered"))
+          : assert.rejects(
+              waiter,
+              outcome === "abort" ? /cancelled/ : /timeout/,
+            );
+      harness.eventBus.emit("socket:status", {
+        clientId: "client",
+        isConnected: true,
+      });
+      if (outcome === "success")
+        harness.eventBus.emit("old-event", "delivered");
+      if (outcome === "abort") controller.abort(new Error("cancelled"));
+      if (outcome === "timeout") t.mock.timers.tick(1000);
+      await result;
+      finishReconnect({ eventName: "new-event" });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(harness.eventBus.listenerCount("old-event"), 0);
+      assert.equal(harness.eventBus.listenerCount("new-event"), 0);
+      assert.equal(harness.eventBus.listenerCount("socket:status"), 1);
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+      assert.equal(clearTimer.mock.callCount(), 1);
+    } finally {
+      harness.cleanup();
+    }
+  });
+}
+
+test("socket waiter removes resources when reconnect fails", async (t) => {
+  const harness = createHarness();
+  const controller = new AbortController();
+  t.mock.method(harness.manager, "getTaskSignal", () => controller.signal);
+  const clearTimer = t.mock.method(globalThis, "clearTimeout");
+  try {
+    const waiter = harness.module.waitForEvent(
+      "old-event",
+      async () => {
+        throw new Error("reconnect failed");
+      },
+      "task-1",
+    );
+    const rejected = assert.rejects(waiter, /reconnect failed/);
+    harness.eventBus.emit("socket:status", {
+      clientId: "client",
+      isConnected: true,
+    });
+    await rejected;
+    assert.equal(harness.eventBus.listenerCount("old-event"), 0);
+    assert.equal(harness.eventBus.listenerCount("socket:status"), 1);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    assert.equal(clearTimer.mock.callCount(), 1);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("already aborted socket waiter installs no listeners or timer", async (t) => {
+  const harness = createHarness();
+  const controller = new AbortController();
+  controller.abort(new Error("cancelled"));
+  t.mock.method(harness.manager, "getTaskSignal", () => controller.signal);
+  const timer = t.mock.method(globalThis, "setTimeout");
+  try {
+    await assert.rejects(
+      harness.module.waitForEvent(
+        "event",
+        async () => ({ eventName: "new" }),
+        "task-1",
+      ),
+      /cancelled/,
+    );
+    assert.equal(harness.eventBus.listenerCount("event"), 0);
+    assert.equal(harness.eventBus.listenerCount("socket:status"), 1);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    assert.equal(timer.mock.callCount(), 0);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("concurrent module cleanup closes owned contexts once without closing the browser", async (t) => {
+  const harness = createHarness();
+  let closeCalls = 0;
+  const context = {
+    close: async () => {
+      closeCalls++;
+    },
+  } as unknown as BrowserContext;
+  t.mock.method(harness.module, "saveAllSessions", async () => {});
+  try {
+    harness.module.setBrowserContext(context);
+    await Promise.all([harness.module.stop(), harness.module.stop()]);
+    assert.equal(closeCalls, 1);
+    assert.deepEqual(harness.module.getContextNames(), []);
+    assert.equal(harness.eventBus.listenerCount("socket:status"), 0);
   } finally {
     harness.cleanup();
   }
@@ -295,6 +418,49 @@ test("legacy Shopee cooldown rows are discarded during schema migration", async 
   } finally {
     db.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Shopee discovery/chat retain their default intervals and enablement", () => {
+  const harness = createHarness();
+  try {
+    for (const enabled of [false, true]) {
+      const module = new ShopeeOrderModule(
+        {
+          db: harness.db,
+          logger,
+          eventBus: harness.eventBus,
+          taskManager: harness.manager,
+          apiBaseUrl: "https://example.test/",
+          authCredentials: { apiKey: "test" },
+        },
+        `shop-${enabled}`,
+        {
+          module: "shopee-order",
+          name: `shop-${enabled}`,
+          auto_reply_chat: enabled,
+        },
+      );
+      assert.deepEqual(
+        module
+          .getLoopDefinitions()
+          .map(({ name, defaultIntervalMs, enabled }) => ({
+            name,
+            defaultIntervalMs,
+            enabled,
+          })),
+        [
+          {
+            name: "order-discovery",
+            defaultIntervalMs: 10_000,
+            enabled: undefined,
+          },
+          { name: "auto-reply", defaultIntervalMs: 5_000, enabled },
+        ],
+      );
+    }
+  } finally {
+    harness.cleanup();
   }
 });
 

@@ -13,7 +13,7 @@ import {
 import { getProjectRoot } from "./path.js";
 
 const DEFAULT_LAUNCH_OPTIONS: LaunchOptions = {
-  headless: false,
+  headless: true,
   channel: "chrome",
   args: [
     "--disable-blink-features=AutomationControlled",
@@ -38,7 +38,7 @@ function mergeLaunchOptions(
   return {
     ...defaults,
     ...configured,
-    headless: false,
+    headless: true,
     ignoreDefaultArgs: Array.from(
       new Set([...configuredIgnoredArgs, ...RESTORED_CHROME_DEFAULT_ARGS]),
     ),
