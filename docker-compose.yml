@@ -10,9 +10,9 @@ services:
     cpus: 2.0
     pids_limit: 250
     stop_grace_period: 12m
-    # Menggunakan init system (tini) untuk membersihkan zombie process Chrome
+    # Menggunakan init system (tini) untuk membersihkan zombie process browser
     init: true
-    # Memperbesar ukuran shared memory agar Chrome stabil dan tidak crash saat memuat halaman web berat
+    # Shared memory browser; limit deployment tetap dipertahankan
     shm_size: '1gb'
     logging:
       driver: json-file

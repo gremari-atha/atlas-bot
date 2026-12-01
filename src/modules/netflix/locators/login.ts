@@ -1,4 +1,4 @@
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 
 export const getLoginEmailInput = (page: Page) =>
   page.locator('[data-uia="field-userLoginId"]');

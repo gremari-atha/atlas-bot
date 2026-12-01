@@ -2,7 +2,7 @@
  * Order List Page Locators
  */
 
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 
 export const getOrderCards = (page: Page) => page.locator("a.order-card");
 

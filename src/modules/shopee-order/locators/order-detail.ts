@@ -2,7 +2,7 @@
  * Order Detail Page Locators
  */
 
-import type { Locator, Page } from "playwright";
+import type { Locator, Page } from "playwright-core";
 
 export const getOrderStatus = (page: Page) =>
   page.locator(".order-status-wrapper .name");

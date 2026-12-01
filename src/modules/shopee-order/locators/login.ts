@@ -2,7 +2,7 @@
  * Login Page Locators
  */
 
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 
 export const getLoginKeyInput = (page: Page) =>
   page.locator('input[name="loginKey"]');

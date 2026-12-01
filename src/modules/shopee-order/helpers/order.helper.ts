@@ -1,4 +1,4 @@
-import { type Page, errors as PlaywrightError } from "playwright";
+import { type Page, errors as PlaywrightError } from "playwright-core";
 import { ElementNotFoundError } from "../../../types/errors.js";
 import { sleep } from "../../../utils/time.js";
 import { MIN_WAIT_TIME_MS, ORDER_CARD_ID_ATTRIBUTE } from "../constants.js";

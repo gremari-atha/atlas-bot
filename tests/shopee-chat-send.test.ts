@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Locator } from "playwright";
+import type { Locator } from "playwright-core";
 import { sendChatMessage } from "../src/modules/shopee-order/helpers/chatbox.helper.js";
 
 function createChatInput(clearAfterPress: number) {

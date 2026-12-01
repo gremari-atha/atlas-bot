@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { BrowserContext, Page } from "playwright";
+import type { BrowserContext, Page } from "playwright-core";
 import { BaseModule } from "../src/core/BaseModule.js";
 import { Database } from "../src/core/Database.js";
 import { EventBus } from "../src/core/EventBus.js";

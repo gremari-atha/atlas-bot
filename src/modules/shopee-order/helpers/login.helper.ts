@@ -1,4 +1,4 @@
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 import { ElementNotFoundError } from "../../../types/errors.js";
 import { sleep } from "../../../utils/time.js";
 import {

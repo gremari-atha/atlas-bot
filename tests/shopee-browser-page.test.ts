@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { BrowserContext, Page } from "playwright";
+import type { BrowserContext, Page } from "playwright-core";
 import { DEFAULT_TIMEOUT_MS } from "../src/modules/shopee-order/constants.js";
 import { createShopeePage } from "../src/modules/shopee-order/helpers/browser.helper.js";
 

@@ -1,4 +1,4 @@
-import type { BrowserContext, Page } from "playwright";
+import type { BrowserContext, Page } from "playwright-core";
 import { DEFAULT_TIMEOUT_MS } from "../constants.js";
 import { registerLanguageSelector } from "./language-selector.helper.js";
 

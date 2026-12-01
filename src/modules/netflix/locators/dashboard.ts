@@ -1,4 +1,4 @@
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 
 export function getNetflixLogoutHomeButton(page: Page) {
   return page.locator('a[data-uia="navigation+profile-menu+item"]');

@@ -1,4 +1,4 @@
-import type { Locator, Page } from "playwright";
+import type { Locator, Page } from "playwright-core";
 
 const getChatConversationList = (page: Page) =>
   page.locator('[data-cy="webchat-conversation-list"]');

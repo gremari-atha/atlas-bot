@@ -1,5 +1,12 @@
 # Desain Atlas Bot untuk Ubuntu Server tanpa desktop
 
+> **Catatan historis (30 November 2026):** keputusan engine Chrome di dokumen ini
+> digantikan oleh migrasi Camoufox atas permintaan pengguna. Batas headless-only,
+> ownership/lifecycle, polling dan concurrency tetap berlaku. Implementasi terbaru
+> dan bukti verifikasi ada pada [bagian G checklist](./headless-linux-checklist.md#g-migrasi-engine-ke-camoufox--30-november-2026)
+> dan panduan aktif di `scripts/README.md`; flag/installer Chrome di bawah bukan
+> petunjuk deployment terbaru.
+
 Tanggal: 28 November 2026; diperbarui 29 November 2026. Status: **migrasi source/deployment diterapkan; validasi dan progres tersedia pada checklist**.
 
 Pelacakan implementasi: [checklist headless Linux](./headless-linux-checklist.md).

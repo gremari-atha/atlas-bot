@@ -29,11 +29,42 @@ WORKDIR /app
 # Set production environment
 ENV NODE_ENV=production
 
-# Keep TLS certificates and fonts; Chrome installs its runtime libraries below.
-RUN apt-get update && apt-get install -y \
+# Firefox runtime libraries on Debian 12 (Playwright 1.61.1), plus Mesa's
+# software renderer. Install explicitly: install-deps also brings in Xvfb.
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fonts-noto-color-emoji \
     fonts-freefont-ttf \
+    libasound2 \
+    libatk1.0-0 \
+    libavcodec59 \
+    libcairo-gobject2 \
+    libcairo2 \
+    libdbus-1-3 \
+    libdbus-glib-1-2 \
+    libfontconfig1 \
+    libfreetype6 \
+    libgdk-pixbuf-2.0-0 \
+    libglib2.0-0 \
+    libgtk-3-0 \
+    libharfbuzz0b \
+    libpango-1.0-0 \
+    libpangocairo-1.0-0 \
+    libx11-6 \
+    libx11-xcb1 \
+    libxcb-shm0 \
+    libxcb1 \
+    libxcomposite1 \
+    libxcursor1 \
+    libxdamage1 \
+    libxext6 \
+    libxfixes3 \
+    libxi6 \
+    libxrandr2 \
+    libxrender1 \
+    libxtst6 \
+    libgl1 \
+    libgl1-mesa-dri \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -42,22 +73,16 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 
-# The locked Playwright CLI installs Chrome stable via apt, including its runtime
-# dependencies. Do not use --with-deps: its generic tools also install a display server.
-# Suppress optional apt recommendations during installation so xdg-utils does not
-# pull X11 utilities or a desktop terminal back into this headless image.
-RUN printf 'APT::Install-Recommends "false";\n' > /etc/apt/apt.conf.d/99atlas-headless-build \
-    && ./node_modules/.bin/playwright install chrome \
-    && rm /etc/apt/apt.conf.d/99atlas-headless-build \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
 # Create necessary runtime directories and set ownership to 'node' non-root user
 RUN mkdir -p /app/storage /app/logs /app/session_data && \
     chown -R node:node /app
 
 # Switch to non-root user
 USER node
+
+# Fetch the package-paired browser and fingerprint data at build time, into the
+# same non-root user's cache used at runtime. No first-launch download needed.
+RUN ./node_modules/.bin/camoufox fetch
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD node -e "const fs=require('fs');const age=Date.now()-Number(fs.readFileSync('/tmp/atlas-bot-heartbeat','utf8'));if(!Number.isFinite(age)||age>60000)process.exit(1)"

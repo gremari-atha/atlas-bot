@@ -2,7 +2,7 @@
  * ShopeeOrderModule - Module untuk memproses order baru di Shopee seller dashboard
  */
 
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 import { BaseModule } from "../../core/BaseModule.js";
 import type { ModuleConfig } from "../../types/config.type.js";
 import { ElementNotFoundError } from "../../types/errors.js";

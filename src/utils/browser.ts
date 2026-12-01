@@ -4,45 +4,41 @@
 
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import {
-  type Browser,
-  type BrowserContext,
-  chromium,
-  type LaunchOptions,
-} from "playwright";
+import { Camoufox, DefaultAddons } from "camoufox";
+import type { Browser, BrowserContext, LaunchOptions } from "playwright-core";
 import { getProjectRoot } from "./path.js";
 
 const DEFAULT_LAUNCH_OPTIONS: LaunchOptions = {
   headless: true,
-  channel: "chrome",
-  args: [
-    "--disable-blink-features=AutomationControlled",
-    "--disable-features=IsolateOrigins,site-per-process",
-  ],
 };
-
-const RESTORED_CHROME_DEFAULT_ARGS = [
-  "--disable-background-timer-throttling",
-  "--disable-backgrounding-occluded-windows",
-  "--disable-renderer-backgrounding",
-  "--disable-dev-shm-usage",
-];
 
 function mergeLaunchOptions(
   defaults: LaunchOptions,
   configured: LaunchOptions = {},
 ): LaunchOptions {
-  const configuredIgnoredArgs = Array.isArray(configured.ignoreDefaultArgs)
-    ? configured.ignoreDefaultArgs
-    : [];
   return {
     ...defaults,
     ...configured,
     headless: true,
-    ignoreDefaultArgs: Array.from(
-      new Set([...configuredIgnoredArgs, ...RESTORED_CHROME_DEFAULT_ARGS]),
-    ),
   };
+}
+
+function launchCamoufox(options: LaunchOptions): Promise<Browser> {
+  // Keep one identity per browser, on the host OS, rather than introducing
+  // per-context fingerprint generation or changes to context ownership.
+  const os = { linux: "linux", darwin: "macos", win32: "windows" }[
+    process.platform as "linux" | "darwin" | "win32"
+  ];
+  return Camoufox({
+    ...options,
+    headless: true,
+    os,
+    locale: "id-ID",
+    config: { timezone: "Asia/Jakarta" },
+    humanize: false,
+    // Camoufox bundles uBlock Origin; preserve the bot's unblocked requests.
+    exclude_addons: [DefaultAddons.UBO],
+  });
 }
 
 type BrowserCallback = () => void;
@@ -74,10 +70,7 @@ export class BrowserProcessManager {
   private readonly disconnectCallbacks = new Set<BrowserCallback>();
   private readonly readyCallbacks = new Set<BrowserCallback>();
 
-  constructor(
-    private readonly launcher: BrowserLauncher = (options) =>
-      chromium.launch(options),
-  ) {}
+  constructor(private readonly launcher: BrowserLauncher = launchCamoufox) {}
 
   configure(options: LaunchOptions): void {
     this.launchOptions = { ...this.launchOptions, ...options };
@@ -225,7 +218,7 @@ export class BrowserProcessManager {
 const browserManager = new BrowserProcessManager();
 
 export async function launchBrowser(options?: LaunchOptions): Promise<Browser> {
-  return chromium.launch(mergeLaunchOptions(DEFAULT_LAUNCH_OPTIONS, options));
+  return launchCamoufox(mergeLaunchOptions(DEFAULT_LAUNCH_OPTIONS, options));
 }
 
 export async function createContext(
@@ -234,8 +227,6 @@ export async function createContext(
 ): Promise<BrowserContext> {
   const contextOptions: Parameters<Browser["newContext"]>[0] = {
     viewport: { width: 1366, height: 768 },
-    userAgent:
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     locale: "id-ID",
     timezoneId: "Asia/Jakarta",
   };

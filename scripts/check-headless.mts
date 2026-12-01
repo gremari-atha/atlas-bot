@@ -55,10 +55,16 @@ try {
       .filter((id) => id !== null && id !== undefined);
     assert.deepEqual((await extractOrderIds(page)).orderIds, reference);
     assert.deepEqual(page.viewportSize(), { width: 1366, height: 768 });
-    const session = await context.newCDPSession(page);
-    const { userAgent } = await session.send("Browser.getVersion");
-    assert.match(userAgent, /Chrome\//);
-    await session.detach();
+    assert.equal(browser.browserType().name(), "firefox");
+    const identity = await page.evaluate(() => ({
+      userAgent: navigator.userAgent,
+      locale: navigator.language,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    }));
+    assert.match(identity.userAgent, /Firefox\//);
+    assert.doesNotMatch(identity.userAgent, /Chrome\//);
+    assert.equal(identity.locale, "id-ID");
+    assert.equal(identity.timezone, "Asia/Jakarta");
     await page.getByLabel("Message").fill("Local fixture only");
     await page.getByRole("button", { name: "Send" }).click();
     assert.equal(await page.getByLabel("Message").inputValue(), "");

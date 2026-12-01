@@ -4,11 +4,12 @@ Before starting the app, prepare the target machine first.
 
 ## Requirements
 
-1. Install Node.js on your operating system.
-2. Install Google Chrome on your operating system.
-3. Make sure you have internet access for `npm install`.
+1. Install Node.js **22.15 or newer** (Docker uses Node 24).
+2. Install Camoufox and its system libraries as described below; Google Chrome
+   and stock Firefox are not used.
+3. Make sure you have internet access for dependency/browser installation.
 
-Chrome runs **headless-only**. A graphical desktop or display server is not
+Camoufox (Firefox-based) runs **headless-only**. A graphical desktop or display server is not
 required, including on Ubuntu Server. There is no remote desktop endpoint.
 
 ## Setup
@@ -19,9 +20,24 @@ required, including on Ubuntu Server. There is no remote desktop endpoint.
 
 ```bash
 npm install
+npx camoufox fetch
 ```
 
-4. Start the app:
+The fetch command installs the browser paired with the locked Camoufox package
+and its fingerprint data, into the current user's cache. Run it as the same user
+that runs the bot. Do not use `camoufox set` to follow a different browser channel.
+The browser archive is large (about 1.3 GB for the validated Linux x64 build), so
+allow enough download time and disk space for the extracted browser too.
+
+On Ubuntu/Debian, install Firefox's shared-library dependencies first. The
+`Dockerfile` lists the Debian 12 packages; Ubuntu package names vary by release.
+The Playwright CLI can install dependencies (`npx playwright-core install-deps firefox`),
+but also installs Xvfb for its headed tooling. **The bot does not use
+or require Xvfb.** Prefer the Docker image for the tested headless-only setup.
+Do not install Playwright's stock Firefox binary in place of Camoufox.
+
+4. For the source repository, build with `npm run build`. Release packages already
+   contain the bundle. Start the app:
 
 ```bash
 npm run start
@@ -30,7 +46,10 @@ npm run start
 ## Notes
 
 - Install Node.js using the official installer for Windows, macOS, or Linux.
-- Install Google Chrome before starting the app because Playwright is configured to use Chrome.
+- The locked runtime is `camoufox@0.5.9` with `playwright-core@1.61.1`; Camoufox
+  requires Playwright below 1.63. The full `playwright` package is no longer needed.
+- Keep the dependencies external to the bundle: Camoufox loads packaged data and
+  native dependencies at runtime. The build script already does this.
 - If you move this package to another machine or operating system, run `npm install` again on that target machine.
 
 ## Docker Compose (source repository)
@@ -44,7 +63,7 @@ docker compose logs -f atlas-bot
 ```
 
 The container runs Node directly as the non-root `node` user, with Compose init
-for child-process reaping. Chrome runs without `DISPLAY`; no desktop packages,
+for child-process reaping. Camoufox runs without `DISPLAY`; no desktop server,
 desktop password, or published browser/remote desktop port are needed. Remove
 obsolete desktop variables from your deployment environment. Do not add an
 `app.headless` setting: browser mode is enforced by the application.
@@ -56,8 +75,30 @@ allow task draining and session persistence; avoid forcing an immediate kill
 while business actions are running. Do not run a second bot instance against
 the same data concurrently.
 
-Non-root execution alone does not enable Chrome's sandbox. This migration
-does not change sandbox policy or expose GPU devices. Workflows requiring
+The image fetches Camoufox and fingerprint data during build as `node`, into
+`/home/node/.cache/camoufox`, so runtime startup does not need to download them.
+Do not mount an empty cache over this directory. Firefox/GTK/Mesa shared libraries
+are installed without Xvfb, a desktop environment or Chrome. Existing bind mounts
+must remain writable by UID/GID 1000, including the `storage` directory for SQLite
+WAL/SHM files; image ownership does not fix host bind-mount permissions.
+
+The migration removes Chrome-only flags and the hardcoded Chrome/Windows UA.
+Camoufox generates the Firefox identity for the host OS; contexts retain viewport
+1366x768, locale `id-ID`, timezone `Asia/Jakarta`, and JSON storage-state paths.
+One browser identity is shared by the existing isolated named contexts; this does
+not add per-context random fingerprints. Humanization is off and the bundled
+uBlock Origin addon is excluded, so no request-blocking addon is introduced.
+Camoufox may warn about the explicitly retained timezone: GeoIP/proxies are not
+enabled automatically, and that warning is not a failed browser launch.
+
+Back up existing session files before deployment. Cookie/localStorage restoration
+still uses Playwright storage-state JSON, but a site can reject a session when
+the engine/fingerprint changes. Re-login may be necessary; do not delete sessions
+or the database preemptively. Camoufox does not guarantee login, CAPTCHA/OTP
+completion, lower resource usage, or Netflix DRM/media playback support.
+
+No sandbox-disabling flags, GPU devices or new security exceptions are added.
+Non-root execution alone is not proof of browser sandbox hardening. Workflows requiring
 manual interaction with a browser window no longer have a desktop fallback;
 verify the login/verification flows you use after release.
 
@@ -69,11 +110,11 @@ npm run build
 env -u DISPLAY node --import tsx scripts/check-headless.mts
 ```
 
-The last command requires installed Chrome and uses only a local HTTP fixture.
+The last command requires installed Camoufox and uses only a local HTTP fixture.
 It does not start the bot, connect to Shopee/Netflix, or use stored sessions.
 
-To also run Chrome-backed regression tests for the Shopee language modal using
-offline HTML fixtures:
+To also run Camoufox-backed regression tests for context isolation, JSON session
+restoration and the Shopee language modal using offline fixtures:
 
 ```bash
 env -u DISPLAY ATLAS_BROWSER_TESTS=1 npm test

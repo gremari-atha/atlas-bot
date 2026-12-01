@@ -2,7 +2,7 @@
  * Locators for Request Reset Password Page
  */
 
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 
 export const getRstPwdEmailRadio = (page: Page) =>
   page.locator('[data-uia="login-help-radio-email"]');

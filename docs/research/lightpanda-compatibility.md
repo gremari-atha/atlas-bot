@@ -3,8 +3,9 @@
 Tanggal penilaian: 28 November 2026.
 
 **Catatan historis:** riset ini merekam baseline sebelum migrasi headless.
-Lightpanda/fallback desktop tidak dipilih untuk implementasi. Runtime terbaru
-tetap Chrome headless-only; lihat [checklist migrasi](../design/headless-linux-checklist.md).
+Lightpanda/fallback desktop tidak dipilih untuk implementasi. Runtime kemudian
+dimigrasikan ke Chrome headless dan, pada 30 November 2026, ke Camoufox headless;
+lihat [checklist migrasi](../design/headless-linux-checklist.md).
 
 ## Kesimpulan
 

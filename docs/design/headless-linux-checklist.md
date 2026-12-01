@@ -4,6 +4,12 @@ Dibuat: 29 November 2026.
 
 Status implementasi: **selesai; checklist agent A–E terverifikasi dan siap handoff**. Belum deploy/rilis; status commit/push mengikuti riwayat Git. Workload manual setelah rilis (M01–M03) tetap belum diuji.
 
+**Pembaruan 30 November 2026:** A–E dan log 29 November adalah bukti historis
+migrasi Chrome/headless. Pengguna selanjutnya meminta engine Camoufox; perubahan
+tersebut menggantikan kewajiban mempertahankan Chrome/UA/flag-nya saja, bukan
+polling, concurrency atau workflow. **Implementasi dan verifikasi teknis Camoufox
+selesai**, dilacak di **bagian G**. Belum deploy atau uji workload situs nyata.
+
 Acuan: [arsitektur headless Linux](./headless-linux-architecture.md).
 
 ## Scope dan aturan progres
@@ -105,3 +111,77 @@ Image lokal yang divalidasi: `atlas-bot:headless-check`, ID `sha256:39fee835328f
 | `sleep` / drain TaskManager | Tidak perlu perubahan runtime: sleep sudah menghapus timer dan abort listener; drain sudah clear timer setelah race. Tes audit sleep ditambahkan; timeout/drain policy tidak diubah. |
 | Race locator/URL/click pada login, MFA, reset, shipping | Tidak ditulis ulang: API wait/click yang digunakan tidak menyediakan pembatalan per-operasi yang setara. Timeout yang ada dan cleanup page tetap dipertahankan; tidak memakai pseudo-cancel wrapper, polling baru, atau menutup warm page untuk membatalkan loser. Bukan klaim bahwa seluruh waiter race telah dieliminasi. |
 | Lifecycle context/page | Tidak dirombak: launch/context deduplication tetap; module cleanup yang idempotent dibuktikan menutup context sekali meski dipanggil bersamaan. `finally` task Shopee/Netflix, abort-close dan warm discovery/chat page dipertahankan. Smoke lokal membuktikan cleanup resource browser fixture, bukan soak situs nyata. |
+
+## G. Migrasi engine ke Camoufox — 30 November 2026
+
+Pemilik implementasi: agent. Deploy dan workload situs nyata tetap pengguna.
+
+- [x] **C01** — Periksa dokumentasi TypeScript resmi yang diberikan pengguna,
+  metadata npm, API rilis yang dipasang dan batas versi Playwright.
+- [x] **C02** — Pin `camoufox@0.5.9` dan `playwright-core@1.61.1`; hapus package
+  `playwright` yang tidak diperlukan, alihkan import type/errors ke core yang sama.
+- [x] **C03** — Ganti singleton dan direct launcher dengan `Camoufox()`, tetap
+  memaksa headless. Hapus channel, flag dan ignored args khusus Chrome.
+- [x] **C04** — Hapus UA Chrome/Windows; biarkan Camoufox memilih identitas Firefox
+  sesuai host OS. Tetap satu identitas browser dengan named context yang terisolasi,
+  viewport 1366x768, `id-ID`, `Asia/Jakarta`, dan storage-state JSON yang sama.
+- [x] **C05** — Nonaktifkan humanization dan kecualikan uBlock Origin bawaan;
+  tidak menambahkan request blocking, GeoIP/proxy atau display/GPU.
+- [x] **C06** — Ganti installer Docker dengan fetch Camoufox/data sebagai user
+  `node`, dan shared library Firefox/GTK/Mesa eksplisit tanpa Xvfb. Pertahankan
+  CMD Node, non-root, healthcheck, init, resource limits, shm, volume dan grace period.
+- [x] **C07** — Regresi lifecycle/business loops, modal dua judul, identitas Firefox,
+  context isolation serta save/restore cookie/localStorage memakai fixture lokal.
+- [x] **C08** — Build, typecheck, Compose dan smoke source tanpa DISPLAY.
+- [x] **C09** — Build image final dan smoke non-root offline dengan limit Compose;
+  periksa tidak ada Chrome/Xvfb/remote desktop serta startup tanpa download.
+- [x] **C10** — Perbarui setup guide dan tandai desain lama sebagai historis;
+  jangan ubah config aktual, session_data, storage atau data pengguna.
+
+### Keputusan dan hasil
+
+- Sumber utama: [dokumentasi TypeScript Camoucore/Camoufox](https://raw.githubusercontent.com/CamouBrowser/camoucore/refs/heads/main/typescript/camoufox/docs/README.md),
+  Context7 `/daijro/camoufox`, metadata npm dan source package yang terpasang.
+  README branch main menjelaskan wrapper Camoucore yang lebih baru; rilis stabil
+  npm saat implementasi adalah `camoufox@0.5.9`, launcher mandiri dengan API
+  `Camoufox()` yang sama. Tidak memilih prerelease npm/Git main.
+- Package stabil tersebut memasangkan binary **158.0.1-beta.41**. Sufiks beta
+  adalah versi binary yang dipasangkan upstream, bukan penggunaan npm dist-tag next.
+  Playwright core dipin di 1.61.1, memenuhi peer dependency `<1.63`.
+- `NewContext()` tidak diperlukan: named context tetap `browser.newContext()`
+  untuk mempertahankan ownership/lifetime dan satu identitas browser, bukan
+  menghasilkan identitas acak baru setiap context. Tidak ada profil persisten baru.
+- Snapshot sesi tetap cookies/localStorage, bukan profil Firefox penuh. Format
+  JSON dapat dibaca tidak membuktikan server menerima sesi Chrome sebelumnya.
+  Backup sebelum deploy; login ulang mungkin diperlukan. Tidak menjamin CAPTCHA,
+  OTP, login Shopee/Netflix, DRM/media playback atau penghematan CPU/RAM.
+- Camoufox mengeluarkan `LeakWarning` karena timezone Jakarta dipertahankan
+  secara eksplisit tanpa GeoIP. Warning tidak disembunyikan dan tidak dijadikan
+  alasan menambah IP lookup/proxy atau mengubah timezone aplikasi.
+- Verifikasi awal: **62/62 tes lulus**, termasuk 13 tes Camoufox-backed (11 modal,
+  2 context/session); source smoke singleton/direct launch tanpa DISPLAY lulus,
+  browser 158.0.1-beta.41. `npm run build`, `tsc --noEmit`, Compose lulus.
+- `npm test` tanpa flag browser: 49 lulus, 13 skip sesuai desain. Biome pada 29
+  file kode/JSON yang berubah lulus dengan dua warning `any` lama di
+  `chatbox.helper.ts` (perubahan file itu hanya import). Scan seluruh repo masih
+  menemukan formatting lama `send-new-password.ts` dan lint HTML fixture modal;
+  keduanya tidak diubah untuk menghindari perubahan di luar scope.
+- Build Docker pertama timeout 120 detik ketika mengunduh archive browser
+  sekitar 1.3 GB; diulang dengan batas waktu lebih panjang. Status image final
+  **lulus**: `atlas-bot:camoufox-check`, ID
+  `sha256:546448536c9bd52d6c2400db8e0634289fea2297975edc6c25741d6cb4111610`
+  (linux/amd64). Binary Camoufox 158.0.1-beta.41 tersedia di cache user node.
+- Smoke image **lulus** dengan `--network=none --init --shm-size=1g --memory=3g
+  --cpus=2 --pids-limit=250`, tanpa bind mount config/storage/session pengguna.
+  UID 1000, direktori runtime writable, SQLite native dengan WAL, navigasi fixture
+  HTTP loopback, DOM read, input/click dan close pada singleton/direct launcher
+  berhasil tanpa DISPLAY atau download saat runtime. Script sementara
+  `/tmp/opencode/atlas-camoufox-image-check.mjs` dan fixture source yang dibundle
+  `/tmp/opencode/atlas-camoufox-image-smoke.mjs` di-mount read-only ke `/app`.
+- Dpkg image memastikan Chrome/Chromium/stock Firefox, Xvfb/Xorg, Openbox/tint2,
+  noVNC/x11vnc/websockify dan utilitas desktop lama tidak terpasang. Image config
+  tetap `USER node`, CMD Node langsung, healthcheck; tidak ada exposed port.
+  SHA-256 bundle image sama dengan build source terakhir:
+  `f85d46252cba15da74b73859221d6debb6473e629957420cce0e06ad3b6a1e2c`.
+- Tidak menjalankan bot utama, login nyata, request OTP atau aksi bisnis.
+  Workload/soak/performance M01–M03 tetap belum diverifikasi.

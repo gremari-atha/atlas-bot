@@ -2,7 +2,7 @@
  * Locators for Change Password Page
  */
 
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 
 export const getLoginHelpAnchor = (page: Page) =>
   page.locator('[data-uia="change-password-page+button"]');

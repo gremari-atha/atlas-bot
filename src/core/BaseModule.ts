@@ -3,7 +3,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { BrowserContext } from "playwright";
+import type { BrowserContext } from "playwright-core";
 import type { ModuleConfig } from "../types/config.type.js";
 import type { EmailContextSubscription } from "../types/connector.type.js";
 import type {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { errors, type Page } from "playwright";
+import { errors, type Page } from "playwright-core";
 import {
   MIN_WAIT_TIME_MS,
   ORDER_CARD_ID_ATTRIBUTE,

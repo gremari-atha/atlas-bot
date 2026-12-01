@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import type { Browser, LaunchOptions } from "playwright";
+import type { Browser, LaunchOptions } from "playwright-core";
 import { sanitizeEmail } from "../src/modules/netflix/utils.js";
 import { BrowserProcessManager } from "../src/utils/browser.js";
 
@@ -26,7 +26,7 @@ class FakeBrowser extends EventEmitter {
   }
 }
 
-test("concurrent browser requests share one Chromium launch", async () => {
+test("concurrent browser requests share one Camoufox launch", async () => {
   let launchCalls = 0;
   const browser = new FakeBrowser();
   const manager = new BrowserProcessManager(async (_options: LaunchOptions) => {
@@ -55,17 +55,9 @@ test("browser launch always remains headless even when configured otherwise", as
   await manager.getBrowser({ headless: false });
 
   assert.equal(receivedOptions?.headless, true);
-  assert.equal(receivedOptions?.channel, "chrome");
-  assert.deepEqual(receivedOptions?.args, [
-    "--disable-blink-features=AutomationControlled",
-    "--disable-features=IsolateOrigins,site-per-process",
-  ]);
-  assert.deepEqual(receivedOptions?.ignoreDefaultArgs, [
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
-    "--disable-dev-shm-usage",
-  ]);
+  assert.equal(receivedOptions?.channel, undefined);
+  assert.equal(receivedOptions?.args, undefined);
+  assert.equal(receivedOptions?.ignoreDefaultArgs, undefined);
 });
 
 test("browser launch preserves configured ignored arguments", async () => {
@@ -80,10 +72,6 @@ test("browser launch preserves configured ignored arguments", async () => {
 
   assert.deepEqual(receivedOptions?.ignoreDefaultArgs, [
     "--custom-default-arg",
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
-    "--disable-dev-shm-usage",
   ]);
 });
 

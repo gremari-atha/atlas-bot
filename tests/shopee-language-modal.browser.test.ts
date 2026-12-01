@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
-import type { Browser, Page } from "playwright";
+import type { Browser, Page } from "playwright-core";
 import { createShopeePage } from "../src/modules/shopee-order/helpers/browser.helper.js";
 import { selectLanguage } from "../src/modules/shopee-order/helpers/language-selector.helper.js";
 import { handleLogin } from "../src/modules/shopee-order/helpers/login.helper.js";

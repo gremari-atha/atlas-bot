@@ -2,7 +2,7 @@
  * Verify Page Locators
  */
 
-import type { Page } from "playwright";
+import type { Page } from "playwright-core";
 
 export const getVerifyOpenModalButton = (page: Page) =>
   page.getByRole("button", { name: "Verifikasi melalui link" });
