@@ -155,9 +155,13 @@ Pemilik implementasi: agent. Deploy dan workload situs nyata tetap pengguna.
   JSON dapat dibaca tidak membuktikan server menerima sesi Chrome sebelumnya.
   Backup sebelum deploy; login ulang mungkin diperlukan. Tidak menjamin CAPTCHA,
   OTP, login Shopee/Netflix, DRM/media playback atau penghematan CPU/RAM.
-- Camoufox mengeluarkan `LeakWarning` karena timezone Jakarta dipertahankan
+- Pada validasi migrasi awal, Camoufox mengeluarkan `LeakWarning` karena timezone Jakarta dipertahankan
   secara eksplisit tanpa GeoIP. Warning tidak disembunyikan dan tidak dijadikan
   alasan menambah IP lookup/proxy atau mengubah timezone aplikasi.
+  Pembaruan 3 Desember 2026 atas permintaan pengguna: launcher memakai
+  `i_know_what_im_doing: true` untuk mengakui pengaturan manual dan meredam warning
+  terkait. Timezone tetap Jakarta tanpa mengikuti IP; tidak mengoreksi mismatch
+  lokasi yang sebenarnya atau menonaktifkan seluruh warning Node.
 - Verifikasi awal: **62/62 tes lulus**, termasuk 13 tes Camoufox-backed (11 modal,
   2 context/session); source smoke singleton/direct launch tanpa DISPLAY lulus,
   browser 158.0.1-beta.41. `npm run build`, `tsc --noEmit`, Compose lulus.

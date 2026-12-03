@@ -35,6 +35,8 @@ function launchCamoufox(options: LaunchOptions): Promise<Browser> {
     os,
     locale: "id-ID",
     config: { timezone: "Asia/Jakarta" },
+    // The fixed Jakarta timezone is intentional, independent of the host IP.
+    i_know_what_im_doing: true,
     humanize: false,
     // Camoufox bundles uBlock Origin; preserve the bot's unblocked requests.
     exclude_addons: [DefaultAddons.UBO],

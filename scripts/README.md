@@ -93,8 +93,10 @@ Camoufox generates the Firefox identity for the host OS; contexts retain viewpor
 One browser identity is shared by the existing isolated named contexts; this does
 not add per-context random fingerprints. Humanization is off and the bundled
 uBlock Origin addon is excluded, so no request-blocking addon is introduced.
-Camoufox may warn about the explicitly retained timezone: GeoIP/proxies are not
-enabled automatically, and that warning is not a failed browser launch.
+The fixed Jakarta timezone is intentional regardless of IP. Camoufox is launched
+with `i_know_what_im_doing: true` to acknowledge manual settings and suppress its
+corresponding leak warnings; this does not correct any actual IP/location mismatch
+or suppress all Node warnings. GeoIP/proxies are not enabled automatically.
 
 Back up existing session files before deployment. Cookie/localStorage restoration
 still uses Playwright storage-state JSON, but a site can reject a session when
