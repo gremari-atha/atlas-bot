@@ -12,6 +12,11 @@ Before starting the app, prepare the target machine first.
 Camoufox (Firefox-based) runs **headless-only**. A graphical desktop or display server is not
 required, including on Ubuntu Server. There is no remote desktop endpoint.
 
+The application heartbeat and Docker healthcheck use the OS temporary directory
+(`node:os.tmpdir()`), including `%TEMP%` on Windows and normally `/tmp` on Linux.
+The bot does not require `C:\tmp` on Windows. The selected temporary directory
+must exist and be writable by the user running the bot.
+
 ## Setup
 
 1. Open a terminal in this folder.

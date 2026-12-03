@@ -2,7 +2,7 @@
  * Volve Capital Bot - Main Entry Point
  */
 
-import { watch, writeFileSync } from "node:fs";
+import { watch } from "node:fs";
 import { resolve } from "node:path";
 import type { AuthCredentials } from "./core/auth.js";
 import { ConfigLoader } from "./core/ConfigLoader.js";
@@ -13,6 +13,7 @@ import { Logger } from "./core/Logger.js";
 import { TaskManager } from "./core/TaskManager.js";
 import { getModuleFactory, getRegisteredModuleNames } from "./modules/index.js";
 import type { AppConfig } from "./types/config.type.js";
+import { writeHeartbeat } from "./utils/heartbeat.js";
 import { getProjectRoot } from "./utils/path.js";
 
 class Application {
@@ -262,10 +263,6 @@ class Application {
   }
 
   private startHeartbeat(): void {
-    const heartbeatPath = "/tmp/atlas-bot-heartbeat";
-    const writeHeartbeat = () => {
-      writeFileSync(heartbeatPath, String(Date.now()));
-    };
     writeHeartbeat();
     this.heartbeatInterval = setInterval(writeHeartbeat, 10_000);
   }
