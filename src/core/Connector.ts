@@ -60,6 +60,8 @@ export class Connector {
   private pongTimeout: NodeJS.Timeout | null = null;
   private reportRetryInterval: NodeJS.Timeout | null = null;
   private isSendingReports = false;
+  private restartPromise: Promise<void> | null = null;
+  private shuttingDown = false;
 
   constructor(
     config: AppConfig,
@@ -68,6 +70,7 @@ export class Connector {
     taskManager: TaskManager,
     logger: Logger,
     eventBus: EventBus,
+    private readonly requestRestart?: () => Promise<void>,
   ) {
     this.socketBaseUrl = getSocketBaseUrl(config.app.api_url);
     this.appName = config.app.name;
@@ -86,6 +89,7 @@ export class Connector {
    * Connect to the server
    */
   async connect(): Promise<void> {
+    if (this.shuttingDown) throw new Error("Connector is shutting down");
     if (!this.config.enabled) {
       this.logger.info("Connector is disabled");
       return;
@@ -268,6 +272,15 @@ export class Connector {
     return this.isConnected;
   }
 
+  async prepareShutdown(): Promise<void> {
+    this.shuttingDown = true;
+    // An in-flight transport reconfiguration may be waiting for authentication.
+    // Cancel that wait rather than blocking shutdown forever; established
+    // sockets remain available for task acknowledgements during the drain.
+    if (this.socket && !this.isConnected) this.disconnect();
+    await this.configUpdateQueue;
+  }
+
   async reconfigure(
     config: AppConfig,
     authCredentials: AuthCredentials,
@@ -285,7 +298,7 @@ export class Connector {
     this.config = config.connector;
     this.authCredentials = authCredentials;
 
-    if (transportChanged && this.config.enabled) {
+    if (transportChanged && this.config.enabled && !this.shuttingDown) {
       await this.connect();
     }
   }
@@ -656,6 +669,14 @@ export class Connector {
     requestId?: string;
     config: AppConfig;
   }): Promise<void> {
+    if (this.shuttingDown) {
+      this.sendConfigUpdateResult(
+        data.requestId,
+        "error",
+        "Application is shutting down",
+      );
+      return;
+    }
     const apply = () => this.applyConfigUpdate(data);
     const operation = this.configUpdateQueue.then(apply, apply);
     this.configUpdateQueue = operation.then(
@@ -751,6 +772,7 @@ export class Connector {
 
   private async handleStandby(standby: boolean): Promise<void> {
     try {
+      if (this.shuttingDown) throw new Error("Application is shutting down");
       await this.taskManager.setStandby(standby);
       const status = standby ? "STANDBY" : "ACTIVE";
       if (this.socket && this.isConnected) {
@@ -771,32 +793,44 @@ export class Connector {
     }
   }
 
-  private async handleRestart(): Promise<void> {
-    try {
-      this.logger.warn("Received restart command, shutting down bot...");
-
-      if (this.socket && this.isConnected) {
-        this.socket.send(
-          JSON.stringify({
-            event: "bot:restart-ack",
-            data: { success: true },
-          }),
+  private handleRestart(): Promise<void> {
+    if (this.restartPromise) return this.restartPromise;
+    this.restartPromise = Promise.resolve().then(async () => {
+      let failure: string | undefined;
+      try {
+        if (this.shuttingDown) throw new Error("Application is shutting down");
+        if (!this.requestRestart)
+          throw new Error("Restart lifecycle is unavailable");
+        await this.requestRestart();
+        this.logger.warn(
+          "Restart request accepted; draining before replacement...",
         );
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
+        this.logger.error(`Failed to request restart: ${failure}`);
+        this.restartPromise = null;
       }
-
-      await new Promise((r) => setTimeout(r, 1000));
-
-      await this.taskManager.prepareRestart();
-      this.disconnect();
-      this.db.close();
-    } catch (err) {
-      this.logger.error(
-        `Failed to restart bot: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      this.logger.warn("Exiting process for Docker to restart container...");
-      process.exit(0);
-    }
+      if (this.socket && this.isConnected) {
+        try {
+          // Accepted, not a claim that the replacement has started successfully.
+          this.socket.send(
+            JSON.stringify({
+              event: "bot:restart-ack",
+              data: failure
+                ? { success: false, message: failure }
+                : { success: true },
+            }),
+          );
+        } catch (error) {
+          // A closing socket must not undo acceptance or reject an unawaited
+          // WebSocket event handler while the restart is already proceeding.
+          this.logger.warn(
+            `Unable to acknowledge restart: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    });
+    return this.restartPromise;
   }
 
   sendConfigSync(config: AppConfig): void {

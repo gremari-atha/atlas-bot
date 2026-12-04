@@ -50,8 +50,11 @@ mkdirSync(distRoot, { recursive: true });
 const nccBin = resolve(
   appRoot,
   "node_modules",
-  ".bin",
-  process.platform === "win32" ? "ncc.cmd" : "ncc",
+  "@vercel",
+  "ncc",
+  "dist",
+  "ncc",
+  "cli.js",
 );
 const sourcePackage = JSON.parse(readFileSync(sourcePackagePath, "utf8"));
 const runtimeDependencies = Object.keys(sourcePackage.dependencies ?? {});
@@ -59,18 +62,22 @@ const externalArgs = runtimeDependencies.flatMap((dependency) => [
   "-e",
   dependency,
 ]);
-const nccResult = spawnSync(
-  nccBin,
-  ["build", "src/main.ts", "-m", "-o", bundleRoot, ...externalArgs],
-  {
-    cwd: appRoot,
-    stdio: "inherit",
-    shell: process.platform === "win32",
-  },
-);
+for (const [entry, output] of [
+  ["src/launcher.ts", bundleRoot],
+  ["src/main.ts", resolve(bundleRoot, "worker")],
+]) {
+  const nccResult = spawnSync(
+    process.execPath,
+    [nccBin, "build", entry, "-m", "-o", output, ...externalArgs],
+    {
+      cwd: appRoot,
+      stdio: "inherit",
+    },
+  );
 
-if (nccResult.status !== 0) {
-  process.exit(nccResult.status ?? 1);
+  if (nccResult.status !== 0) {
+    process.exit(nccResult.status ?? 1);
+  }
 }
 
 pruneBundleArtifacts(bundleRoot);

@@ -2,14 +2,18 @@ module.exports = {
   apps: [
     {
       name: "atlas-bot-dev",
-      script: "npx",
-      args: "tsx watch src/main.ts",
+      script: "src/launcher.ts",
+      interpreter: "node",
+      node_args: "--import tsx",
+      args: "--watch",
       env: {
         NODE_ENV: "development",
       },
-      // Since tsx watch handles hot-reloads internally, PM2 doesn't need to watch files.
-      // But PM2 will still auto-restart the process if it exits with process.exit(0).
+      // Atlas launcher owns hot reload and requested restarts. PM2 watches only
+      // the launcher process, not a separate tsx watcher.
       autorestart: true,
+      shutdown_with_message: true,
+      kill_timeout: 720000,
       max_memory_restart: "1G",
     },
     {
@@ -20,6 +24,8 @@ module.exports = {
         PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1",
       },
       autorestart: true,
+      shutdown_with_message: true,
+      kill_timeout: 720000,
       max_memory_restart: "1G",
     },
   ],

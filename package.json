@@ -2,7 +2,7 @@
   "name": "atlas-bot",
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/main.ts",
+    "dev": "node --import tsx src/launcher.ts --watch",
     "build": "node scripts/build.mjs",
     "test": "node --import tsx --test tests/*.test.ts",
     "start": "node dist/bundle/index.js"

@@ -87,5 +87,6 @@ RUN ./node_modules/.bin/camoufox fetch
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD node -e "const fs=require('fs');const path=require('path').join(require('os').tmpdir(),'atlas-bot-heartbeat');const age=Date.now()-Number(fs.readFileSync(path,'utf8'));if(!Number.isFinite(age)||age>60000)process.exit(1)"
 
-# Exec form forwards container signals directly to Node (Compose provides init).
+# Exec form signals the Node launcher, which drains its worker over IPC.
+# Compose provides init; requested bot restarts do not need a container restart.
 CMD ["node", "dist/bundle/index.js"]

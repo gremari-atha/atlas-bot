@@ -7,7 +7,7 @@ const currentDirname = dirname(currentFilename);
 
 export function getProjectRoot(): string {
   // When running from source, resolve the workspace package root.
-  if (currentDirname.includes(`${sep}src${sep}`)) {
+  if (currentDirname.endsWith(`${sep}src${sep}utils`)) {
     return resolve(currentDirname, "../..");
   }
 

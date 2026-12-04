@@ -22,11 +22,14 @@ const { combine, timestamp, printf, errors } = format;
 
 export class Logger {
   private winston: WinstonLogger;
+  private fileTransport: DailyRotateFile;
   private instanceId: string | null;
   private authCredentials: AuthCredentials;
   private baseApiUrl: string;
   private botName: string;
   private eventBus: EventBus | null = null;
+  private children = new Set<Logger>();
+  private closePromise: Promise<void> | null = null;
 
   constructor(
     config: LoggerConfig,
@@ -81,6 +84,13 @@ export class Logger {
       format.json(),
     );
 
+    this.fileTransport = new DailyRotateFile({
+      filename: resolve(logDir, "app-%DATE%.log"),
+      datePattern: "YYYY-MM-DD",
+      maxSize: "20m",
+      maxFiles: "14d",
+      format: fileFormat,
+    });
     this.winston = createLogger({
       level: config.level,
       transports: [
@@ -89,13 +99,7 @@ export class Logger {
           format: combine(timestamp({ format: "HH:mm:ss" }), consoleFormat),
         }),
         // Daily rotating file transport
-        new DailyRotateFile({
-          filename: resolve(logDir, "app-%DATE%.log"),
-          datePattern: "YYYY-MM-DD",
-          maxSize: "20m",
-          maxFiles: "14d",
-          format: fileFormat,
-        }),
+        this.fileTransport,
       ],
     });
   }
@@ -114,6 +118,7 @@ export class Logger {
     if (this.eventBus) {
       childLogger.setEventBus(this.eventBus);
     }
+    this.children.add(childLogger);
     return childLogger;
   }
 
@@ -153,6 +158,7 @@ export class Logger {
   }
 
   log(level: LogLevel, message: string, context?: LogContext): void {
+    if (this.closePromise) return;
     const instanceId = context?.instanceId || this.instanceId;
 
     this.winston.log({
@@ -199,10 +205,39 @@ export class Logger {
     });
   }
 
-  /**
-   * Close logger (no-op, kept for backward compatibility)
-   */
-  async close(): Promise<void> {
-    // No longer needs to sync to API
+  /** Flush owned file/console loggers; remote HTTP delivery stays best-effort. */
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closePromise = (async () => {
+      const results = await Promise.allSettled([
+        ...[...this.children].map((child) => child.close()),
+        // The transport's Writable "finish" can precede its underlying file
+        // stream flushing. Wait for the actual file stream too (pinned DRF).
+        new Promise<void>((resolve, reject) => {
+          this.fileTransport.logStream.once("finish", resolve);
+          this.fileTransport.logStream.once("error", reject);
+        }),
+        new Promise<void>((resolve, reject) => {
+          const finished = () => {
+            this.winston.off("error", failed);
+            resolve();
+          };
+          const failed = (error: Error) => {
+            this.winston.off("finish", finished);
+            reject(error);
+          };
+          this.winston.once("finish", finished);
+          this.winston.once("error", failed);
+          this.winston.end();
+        }),
+      ]);
+      this.children.clear();
+      const errors = results
+        .filter((result) => result.status === "rejected")
+        .map((result) => result.reason);
+      if (errors.length)
+        throw new AggregateError(errors, "Failed to flush application loggers");
+    })();
+    return this.closePromise;
   }
 }

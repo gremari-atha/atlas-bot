@@ -164,6 +164,49 @@ async function startBlockingTask(
   assert.equal(harness.module.taskStarted, true);
 }
 
+test("restart drains active work and preserves pending tasks", async () => {
+  const harness = createHarness(1);
+  try {
+    await harness.module.init();
+    await harness.manager.start();
+    await startBlockingTask(harness);
+    let completed = false;
+    const restart = harness.manager.prepareRestart().then(() => {
+      completed = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(completed, false);
+    harness.module.releaseTask?.();
+    await restart;
+    assert.equal(harness.manager.getStatus().lifecycleState, "RESTARTING");
+    assert.equal(
+      harness.db.get<{ status: string }>(
+        "SELECT status FROM sys_tasks WHERE id='pending-task'",
+      )?.status,
+      "PENDING",
+    );
+  } finally {
+    harness.module.releaseTask?.();
+    await harness.manager.stop();
+    harness.cleanup();
+  }
+});
+
+test("restart preparation reports module cleanup failure instead of succeeding", async () => {
+  const harness = createHarness();
+  const stop = harness.module.stop.bind(harness.module);
+  try {
+    harness.module.stop = async () => {
+      throw new Error("fixture cleanup failure");
+    };
+    await assert.rejects(harness.manager.prepareRestart(), AggregateError);
+  } finally {
+    harness.module.stop = stop;
+    await harness.manager.stop();
+    harness.cleanup();
+  }
+});
+
 test("named loops run independently without overlapping themselves", async () => {
   const harness = createHarness();
   try {

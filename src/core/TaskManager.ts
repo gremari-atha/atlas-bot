@@ -551,9 +551,11 @@ export class TaskManager {
       this.processInterval = null;
     }
 
+    const errors: unknown[] = [];
     try {
       await this.quiesceActiveWork(`Task manager ${state.toLowerCase()}`);
     } catch (error) {
+      errors.push(error);
       this.logger.error(
         `TaskManager ${state.toLowerCase()} drain failed; continuing cleanup: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -565,6 +567,7 @@ export class TaskManager {
         await instance.stop();
         this.logger.info(`Module stopped: ${instanceId}`);
       } catch (err) {
+        errors.push(err);
         this.logger.error(
           `Error stopping module ${instanceId}: ${err instanceof Error ? err.message : "Unknown error"}`,
         );
@@ -572,8 +575,12 @@ export class TaskManager {
     }
 
     // Close global browser
-    await closeGlobalBrowser();
-    this.logger.info("Global browser closed");
+    try {
+      await closeGlobalBrowser();
+      this.logger.info("Global browser closed");
+    } catch (error) {
+      errors.push(error);
+    }
 
     this.removeBrowserDisconnectListener?.();
     this.removeBrowserReadyListener?.();
@@ -581,6 +588,11 @@ export class TaskManager {
     this.removeBrowserReadyListener = null;
 
     this.logger.info(`TaskManager ${state.toLowerCase()} completed`);
+    if (errors.length)
+      throw new AggregateError(
+        errors,
+        `TaskManager ${state.toLowerCase()} cleanup failed`,
+      );
   }
 
   /**

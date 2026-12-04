@@ -20,7 +20,7 @@ must exist and be writable by the user running the bot.
 ## Setup
 
 1. Open a terminal in this folder.
-2. Review and update `config.toml` before running the app. Set `[app].api_base_url` to a hostname or `host:port` only, without `https://`, `wss://`, or any path.
+2. Review and update `config.toml` before running the app. Set `[app].api_url` to the full HTTP(S) URL, for example `https://api.example.com`.
 3. Install dependencies:
 
 ```bash
@@ -56,6 +56,54 @@ npm run start
 - Keep the dependencies external to the bundle: Camoufox loads packaged data and
   native dependencies at runtime. The build script already does this.
 - If you move this package to another machine or operating system, run `npm install` again on that target machine.
+
+## Restart, standby and shutdown (Windows/Linux)
+
+The supported entry points all use the same Node launcher:
+
+- Source development: `npm run dev` (or `node --import tsx src/launcher.ts --watch`).
+- Source checkout after build: `npm start` (or `node dist/bundle/index.js`).
+- Extracted release: `npm start` (or `node bundle/index.js` from the release folder).
+- Docker: the existing Node CMD starts that same bundled launcher.
+
+Keep the **whole `bundle` directory**, including `worker/index.js`, when deploying.
+Do not run `src/main.ts` or `bundle/worker/index.js` as the entry point: those are
+internal workers, not supervisors. No PM2 or Docker is required for a requested restart.
+
+The launcher owns one worker. A dashboard restart is accepted once, drains active
+tasks/loops using the existing timeout policies, saves sessions and closes resources.
+Only after the old worker exits cleanly does the launcher create a fresh worker.
+Duplicate requests during that drain are combined. The restart ACK means **accepted**,
+not that the new worker is already ready; check the new startup log and control
+connection. Restart from standby starts ACTIVE, as before. In Docker, a requested
+restart now replaces the worker **inside the same container**; the container ID and
+container restart counter need not change.
+
+Standby/resume stays in the same worker, keeps the control connection alive and
+preserves pending tasks. Resume recreates browser resources lazily. Neither path
+changes the order-discovery/chat intervals or concurrency settings.
+
+Use Ctrl+C or a normal supervisor/container stop for graceful shutdown. On Windows,
+the launcher tells the worker to drain through IPC instead of forcefully sending
+SIGTERM to it. Stop takes precedence over an in-flight restart and never respawns.
+Dev source changes also wait for this drain; there is no five-second forced kill.
+Changes to the launcher's own implementation require restarting `npm run dev`.
+
+If a worker crashes or startup/cleanup fails, the launcher exits nonzero rather
+than retrying forever. Without an external supervisor, inspect the error and start
+it again manually. Docker's existing restart policy and PM2 autorestart remain
+external crash recovery. `ecosystem.config.cjs` uses a shutdown message and a
+12-minute grace period; allow sufficient grace in any other supervisor too.
+Its memory limit monitors the launcher, not aggregate worker/browser memory;
+Docker resource limits remain unchanged. Never run multiple launchers against the
+same database/session directories.
+
+Linux fixture tests cover restart, duplicate requests, stop races, dev reload,
+IPC disconnect and actual bundled WebSocket commands. The IPC design is intended
+for Windows too, but Windows Ctrl+C, repeated restart and browser resume still
+need a real Windows validation. Forced terminal closure, Task Manager kill,
+SIGKILL or power loss cannot guarantee cleanup/session persistence. Local file
+logs are flushed before exit; remote HTTP log delivery remains best-effort.
 
 ## Docker Compose (source repository)
 
@@ -114,10 +162,16 @@ verify the login/verification flows you use after release.
 ```bash
 npm test
 npm run build
+node scripts/check-lifecycle.mjs
+node scripts/check-lifecycle.mjs --source
 env -u DISPLAY node --import tsx scripts/check-headless.mts
 ```
 
-The last command requires installed Camoufox and uses only a local HTTP fixture.
+The lifecycle smoke uses a fresh temporary folder, fake key and local WebSocket
+server with no business modules; it tests the built launcher/worker without real
+credentials. `--source` copies the source into that temporary folder, links the
+installed dependencies and also checks dev file reload, without editing your
+configuration/source files. The last command requires installed Camoufox and uses only a local HTTP fixture.
 It does not start the bot, connect to Shopee/Netflix, or use stored sessions.
 
 To also run Camoufox-backed regression tests for context isolation, JSON session
@@ -127,6 +181,8 @@ restoration and the Shopee language modal using offline fixtures:
 env -u DISPLAY ATLAS_BROWSER_TESTS=1 npm test
 ```
 
+This also tests two real Camoufox standby/resume cycles, page/browser replacement,
+session JSON saving and pending-task preservation using local fixtures.
 Without this flag, the browser-specific tests are skipped; other tests still run.
 The language handler uses dialog role, either title "Select Your Language" or
 "Pilih bahasa Anda", and the exact "Bahasa Indonesia" button, not generated CSS classes.
