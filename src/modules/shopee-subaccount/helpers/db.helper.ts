@@ -657,6 +657,16 @@ export function markMissingShopFollowUpsFailed(
 // Chat / auto-reply
 // ============================================================================
 
+export function getChatRecords(
+  db: Database,
+  instanceId: string,
+): ChatRecord[] {
+  return db.all<ChatRecord>(
+    `SELECT * FROM shopee_subaccount_chat WHERE module_instance_id = ?`,
+    [instanceId],
+  );
+}
+
 export function getChatRecord(
   db: Database,
   instanceId: string,

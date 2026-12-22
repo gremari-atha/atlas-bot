@@ -1,9 +1,6 @@
 import type { Locator, Page } from "playwright-core";
 import { sleep } from "../../../utils/time.js";
-import {
-  CHAT_SEND_CONFIRM_DELAY_MS,
-  MIN_WAIT_TIME_MS,
-} from "../constants.js";
+import { CHAT_SEND_CONFIRM_DELAY_MS, MIN_WAIT_TIME_MS } from "../constants.js";
 import {
   getChatRows,
   getModeResponOption,
@@ -79,7 +76,8 @@ export async function readChatRows(page: Page): Promise<ChatRow[]> {
           const topRow = column?.children?.[0];
           const previewRow = column?.children?.[1];
           const shopRow = column?.children?.[2];
-          const usernameEl = topRow?.children?.[0]?.children?.[0]?.children?.[0];
+          const usernameEl =
+            topRow?.children?.[0]?.children?.[0]?.children?.[0];
           const timeEl = topRow?.children?.[1];
           const previewEl =
             previewRow?.children?.[0]?.querySelector?.("span[title]") ??
@@ -87,25 +85,48 @@ export async function readChatRows(page: Page): Promise<ChatRow[]> {
           const badgeParent = previewRow?.children?.[1];
           const badgeEl = badgeParent?.querySelector?.(":scope > div");
           const shopEl = shopRow?.lastElementChild;
-          const username = clean(typeof usernameEl?.innerText === "string" ? usernameEl.innerText : usernameEl?.textContent);
-          const shopRaw = clean(typeof shopEl?.innerText === "string" ? shopEl.innerText : shopEl?.textContent);
-          const badge = clean(typeof badgeEl?.innerText === "string" ? badgeEl.innerText : badgeEl?.textContent);
+          const username = clean(
+            typeof usernameEl?.innerText === "string"
+              ? usernameEl.innerText
+              : usernameEl?.textContent,
+          );
+          const shopRaw = clean(
+            typeof shopEl?.innerText === "string"
+              ? shopEl.innerText
+              : shopEl?.textContent,
+          );
+          const badge = clean(
+            typeof badgeEl?.innerText === "string"
+              ? badgeEl.innerText
+              : badgeEl?.textContent,
+          );
           const preview = clean(
             previewEl?.getAttribute?.("title") ?? previewEl?.innerText ?? "",
           );
           if (!username) return null;
+          const status = !badgeEl
+            ? "replied_active"
+            : /^\d+\+?$/.test(badge)
+              ? "unread"
+              : /^ditutup$/i.test(badge)
+                ? "closed"
+                : "replied_active";
           return {
             index,
             username,
-            time: clean(typeof timeEl?.innerText === "string" ? timeEl.innerText : timeEl?.textContent),
+            time: clean(
+              typeof timeEl?.innerText === "string"
+                ? timeEl.innerText
+                : timeEl?.textContent,
+            ),
             preview,
             shopRaw,
             shopName: normalizedShop(shopRaw),
-            status: badgeEl ? (badge ? "unread" : "replied_active") : "replied_active",
+            status,
             badge,
           };
         })
-        .filter(Boolean);
+        .filter((row) => row !== null) as any;
     });
   } catch {
     return [];
@@ -116,11 +137,16 @@ export async function readChatRows(page: Page): Promise<ChatRow[]> {
  * Normalize the DOM raw status using the confirmed classification rules.
  * Kept as a pure post-processor so tests can exercise the filter contract.
  */
-export function normalizeChatRows(rawRows: Omit<ChatRow, "status" | "shopName" | "badge">[] & {
-  badge?: string;
-  status?: ChatRowStatus;
-  shopRaw: string;
-}[]): ChatRow[] {
+export function normalizeChatRows(
+  rawRows: Array<{
+    index: number;
+    username: string;
+    time: string;
+    preview: string;
+    shopRaw: string;
+    badge?: string;
+  }>,
+): ChatRow[] {
   return rawRows.map((row) => ({
     index: row.index,
     username: row.username,
@@ -129,7 +155,7 @@ export function normalizeChatRows(rawRows: Omit<ChatRow, "status" | "shopName" |
     shopRaw: row.shopRaw,
     shopName: normalizeShopName(row.shopRaw),
     badge: row.badge ?? "",
-    status: row.status ?? classifyBadgeText(row.badge ?? ""),
+    status: classifyBadgeText(row.badge ?? ""),
   }));
 }
 
@@ -138,7 +164,10 @@ export function selectChatCandidates(
   pendingKeys: Set<string>,
 ): ChatRow[] {
   return rows.filter((row) => {
-    if (row.username.includes(" telah ") || row.username.includes(" telah bergabung")) {
+    if (
+      row.username.includes(" telah ") ||
+      row.username.includes(" telah bergabung")
+    ) {
       return false;
     }
     if (row.status === "unread") return true;
@@ -158,8 +187,7 @@ export async function findRowIndex(
   return (
     rows.find(
       (row) =>
-        row.username === username &&
-        row.shopName.toLowerCase() === targetShop,
+        row.username === username && row.shopName.toLowerCase() === targetShop,
     )?.index ?? -1
   );
 }
@@ -196,12 +224,16 @@ export async function ensureWebchatReady(
   await scrollChatListToTop(page);
   if (switched) await sleep(1200, options.signal);
 
-  let count = await getChatRows(page).count().catch(() => 0);
+  let count = await getChatRows(page)
+    .count()
+    .catch(() => 0);
   if (count === 0) {
     const started = Date.now();
     while (Date.now() - started < 6000) {
       if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
-      count = await getChatRows(page).count().catch(() => 0);
+      count = await getChatRows(page)
+        .count()
+        .catch(() => 0);
       if (count > 0) break;
       await sleep(400, options.signal);
     }
@@ -215,7 +247,9 @@ export async function ensureWebchatReady(
     await triggerAfterReload
       .waitFor({ state: "visible", timeout: 15_000 })
       .catch(() => {});
-    mode = ((await triggerAfterReload.innerText().catch(() => "")) ?? "").trim();
+    mode = (
+      (await triggerAfterReload.innerText().catch(() => "")) ?? ""
+    ).trim();
     if (!/Mode Respon/i.test(mode)) {
       await triggerAfterReload.click().catch(() => {});
       await sleep(500);
@@ -231,7 +265,9 @@ export async function ensureWebchatReady(
     const t0 = Date.now();
     while (Date.now() - t0 < 15_000) {
       if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
-      count = await getChatRows(page).count().catch(() => 0);
+      count = await getChatRows(page)
+        .count()
+        .catch(() => 0);
       if (count > 0) break;
       await sleep(400, options.signal);
     }
@@ -275,7 +311,7 @@ export async function verifyWebchatConversation(
             if (!visible(element)) return false;
             if (element.children.length > 1) return false;
             if (clean(element.innerText) !== targetUser) return false;
-            if (element.closest('.shopee-react-checkbox-group')) return false;
+            if (element.closest(".shopee-react-checkbox-group")) return false;
             return true;
           });
           if (!match) return { user: false, shop: false };
@@ -324,7 +360,9 @@ export async function sendWebchatReplyMessage(
     : fallback;
   await input.waitFor({ state: "visible", timeout: 15_000 });
   const beforeLast = (
-    (await getWebchatLastSendBubble(page).innerText().catch(() => "")) ?? ""
+    (await getWebchatLastSendBubble(page)
+      .innerText()
+      .catch(() => "")) ?? ""
   )
     .replace(/\s+/g, " ")
     .trim();
@@ -349,7 +387,9 @@ export async function sendWebchatReplyMessage(
     while (Date.now() - started < 12_000) {
       if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
       const last = (
-        (await getWebchatLastSendBubble(page).innerText().catch(() => "")) ?? ""
+        (await getWebchatLastSendBubble(page)
+          .innerText()
+          .catch(() => "")) ?? ""
       )
         .replace(/\s+/g, " ")
         .trim();
@@ -426,4 +466,10 @@ export async function waitWebchatBubbles(page: Page, timeoutMs = 12_000) {
 }
 
 // Re-exported to keep mini-chat helpers reachable from the chat module phase.
-export { ensureOrderChatOpen, getMiniChatPanel, getMiniChatTextarea, sendMiniChatMessage, MIN_WAIT_TIME_MS };
+export {
+  ensureOrderChatOpen,
+  getMiniChatPanel,
+  getMiniChatTextarea,
+  MIN_WAIT_TIME_MS,
+  sendMiniChatMessage,
+};

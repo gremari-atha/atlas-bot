@@ -30,6 +30,7 @@ import {
   SUSPENDED_REASON_CREDENTIAL_INVALID,
   SUSPENDED_REASON_LOGIN_FAILED,
   URL_PATTERNS,
+  WEBCHAT_URL,
 } from "./constants.js";
 import {
   AlreadyProcessedError,
@@ -45,13 +46,25 @@ import {
 } from "./errors.js";
 import { createShopeeSubaccountPage } from "./helpers/browser.helper.js";
 import {
+  clickChatRowAndWaitReady,
+  ensureWebchatReady,
+  readChatRows,
+  selectChatCandidates,
+  sendWebchatReplyMessage,
+  verifyWebchatConversation,
+  waitWebchatBubbles,
+} from "./helpers/chat.helper.js";
+import {
   canExecuteFollowUp,
+  canSendAutoReply,
   claimOrderForProcessing,
   claimQueuedOrdersForShop,
   clearSuspendedState,
   computeCredentialHash,
   ensureRuntimeStateColumns,
+  findListedShopByName,
   findListedShopByUsername,
+  getChatRecords,
   getDueFollowUpsForShop,
   getFollowUp,
   getListedShops,
@@ -65,6 +78,8 @@ import {
   recoverOrphanedOrders,
   releaseOrderForRetry,
   resetFailureCount,
+  saveChatReply,
+  saveChatStatus,
   scheduleFollowUp,
   setFollowUpStatus,
   setNoticeRequestId,
@@ -300,19 +315,21 @@ export class ShopeeSubaccountModule extends BaseModule {
   }
 
   getLoopDefinitions(): ModuleLoopDefinition[] {
-    return [
+    const loops: ModuleLoopDefinition[] = [
       {
         name: "order-discovery",
         defaultIntervalMs: 10_000,
         execute: (signal) => this.runOrderDiscovery(signal),
       },
-      {
+    ];
+    if (this.moduleConfig.auto_reply_chat === true) {
+      loops.push({
         name: "auto-reply",
         defaultIntervalMs: 30_000,
-        enabled: this.moduleConfig.auto_reply_chat === true,
         execute: (signal) => this.checkAndReplyChats(signal),
-      },
-    ];
+      });
+    }
+    return loops;
   }
 
   // ==========================================================================
@@ -1702,17 +1719,206 @@ export class ShopeeSubaccountModule extends BaseModule {
     signal.throwIfAborted();
     if (this.isSuspended()) return;
     if (this.moduleConfig.auto_reply_chat !== true) return;
-    const context = await this.getOrCreateContext("shopee");
-    if (!this.chatPage || this.chatPage.isClosed()) {
-      this.chatPage = await createShopeeSubaccountPage(context);
+    const listedShops = getListedShops(this.db, this.instanceId);
+    if (listedShops.length === 0) {
+      this.logger.debug(
+        "Registry toko belum terisi; auto-reply menunggu tanpa membalas",
+      );
+      return;
     }
-    const page = this.chatPage;
-    if (!page.url().includes(URL_PATTERNS.WEBCHAT)) {
-      await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
-      const snapshot = await readLoginOutcomeSnapshot(page);
-      if (classifyLoginOutcome(snapshot) !== "success") {
-        await this.ensureAuthenticated(signal);
+    const replyMessages = this.moduleConfig.reply_messages ?? [];
+    if (!replyMessages.length) return;
+
+    while (this.shopSwitchLease) {
+      signal.throwIfAborted();
+      await sleep(100, signal);
+    }
+    this.chatCriticalBusy = true;
+    try {
+      const context = await this.getOrCreateContext("shopee");
+      if (!this.chatPage || this.chatPage.isClosed()) {
+        this.chatPage = await createShopeeSubaccountPage(context);
       }
+      const page = this.chatPage;
+      const needsNavigation =
+        !page.url().includes(URL_PATTERNS.WEBCHAT) ||
+        isVerifyCaptchaUrl(page.url()) ||
+        (await getSubaccountLoginInput(page)
+          .isVisible()
+          .catch(() => false));
+      if (needsNavigation) {
+        await this.navigateWithLogin(
+          page,
+          WEBCHAT_URL,
+          "auto-reply:webchat",
+          signal,
+        );
+      } else {
+        const snapshot = await readLoginOutcomeSnapshot(page);
+        if (snapshot.captchaModalVisible) {
+          await this.handleCaptchaDuringPhase(
+            page,
+            "auto-reply:webchat",
+            WEBCHAT_URL,
+            signal,
+          );
+        } else if (this.needsLoginSnapshot(snapshot)) {
+          await this.navigateWithLogin(
+            page,
+            WEBCHAT_URL,
+            "auto-reply:webchat",
+            signal,
+          );
+        }
+      }
+
+      const chatOptions = {
+        signal,
+        onCaptcha: async () => {
+          await this.handleCaptchaDuringPhase(
+            page,
+            "auto-reply:webchat",
+            WEBCHAT_URL,
+            signal,
+          );
+        },
+      };
+      await ensureWebchatReady(page, chatOptions);
+
+      const pendingKeys = new Set(
+        getChatRecords(this.db, this.instanceId)
+          .filter((record) => record.lastStatus === "pending")
+          .map((record) => `${record.username}\u0000${record.shopName}`),
+      );
+      const rows = await readChatRows(page);
+      const candidates = selectChatCandidates(rows, pendingKeys);
+      for (const candidate of candidates) {
+        signal.throwIfAborted();
+        if (this.isSuspended()) return;
+        const shop = findListedShopByName(
+          this.db,
+          this.instanceId,
+          candidate.shopName,
+        );
+        if (!shop) {
+          const message = `toko ${candidate.shopName} tidak terdaftar di sub akun`;
+          saveChatStatus(
+            this.db,
+            this.instanceId,
+            candidate.username,
+            candidate.shopName,
+            null,
+            "not_registered",
+            message,
+          );
+          this.logger.warn(message);
+          continue;
+        }
+        if (
+          !canSendAutoReply(
+            this.db,
+            this.instanceId,
+            candidate.username,
+            candidate.shopName,
+          )
+        ) {
+          this.logger.debug(
+            `Skip auto reply untuk ${candidate.username} @ ${candidate.shopName} (cooldown 24 jam)`,
+          );
+          continue;
+        }
+        await this.processChatCandidate(
+          page,
+          candidate.username,
+          shop.shopUsername,
+          candidate.shopName,
+          replyMessages,
+          chatOptions,
+        );
+      }
+    } finally {
+      this.chatCriticalBusy = false;
+    }
+  }
+
+  private async processChatCandidate(
+    page: Page,
+    username: string,
+    shopUsername: string,
+    shopName: string,
+    replyMessages: string[],
+    options: {
+      signal: AbortSignal;
+      onCaptcha: () => Promise<void>;
+    },
+  ): Promise<void> {
+    saveChatStatus(
+      this.db,
+      this.instanceId,
+      username,
+      shopName,
+      shopUsername,
+      "pending",
+      null,
+    );
+    try {
+      await clickChatRowAndWaitReady(page, username, shopName, options);
+      const headerOk = await verifyWebchatConversation(
+        page,
+        username,
+        shopName,
+        10_000,
+        options,
+      );
+      if (!headerOk) {
+        throw new Error(`Header percakapan bukan ${username}`);
+      }
+      await waitWebchatBubbles(page);
+      const lastSend = (
+        (await page
+          .locator('[data-cy="webchat-message-send"]')
+          .last()
+          .innerText()
+          .catch(() => "")) ?? ""
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+      if (replyMessages.some((message) => lastSend.includes(message))) {
+        saveChatReply(
+          this.db,
+          this.instanceId,
+          username,
+          shopName,
+          shopUsername,
+        );
+        this.logger.info(
+          `Auto reply ${username} @ ${shopName} sudah ada (guard duplikat)`,
+        );
+        return;
+      }
+      for (const message of replyMessages) {
+        options.signal.throwIfAborted();
+        await sendWebchatReplyMessage(page, message, options);
+      }
+      saveChatReply(this.db, this.instanceId, username, shopName, shopUsername);
+      this.logger.info(
+        `Auto reply successfully sent to ${username} @ ${shopName}`,
+      );
+    } catch (error) {
+      if (options.signal.aborted) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      saveChatStatus(
+        this.db,
+        this.instanceId,
+        username,
+        shopName,
+        shopUsername,
+        "pending",
+        message,
+      );
+      this.logger.warn(
+        `Auto reply gagal untuk ${username} @ ${shopName} (tetap pending): ${message}`,
+      );
     }
   }
 }
