@@ -40,15 +40,21 @@ import {
   NoAccountError,
   NoProductBindError,
   ShopMismatchError,
+  ShopNotRegisteredError,
   TaskAbortedError,
 } from "./errors.js";
 import { createShopeeSubaccountPage } from "./helpers/browser.helper.js";
 import {
+  canExecuteFollowUp,
   claimOrderForProcessing,
   claimQueuedOrdersForShop,
   clearSuspendedState,
   computeCredentialHash,
   ensureRuntimeStateColumns,
+  findListedShopByUsername,
+  getDueFollowUpsForShop,
+  getFollowUp,
+  getListedShops,
   getOrder,
   getRuntimeState,
   hasNonTerminalOrdersForShop,
@@ -60,11 +66,13 @@ import {
   releaseOrderForRetry,
   resetFailureCount,
   scheduleFollowUp,
+  setFollowUpStatus,
   setNoticeRequestId,
   setShopError,
   setSubmitRequestId,
   setSuspendedState,
   syncShops,
+  updateFollowUpCheckpoint,
   updateOrderStatus,
   upsertDiscoveredOrder,
 } from "./helpers/db.helper.js";
@@ -1086,6 +1094,9 @@ export class ShopeeSubaccountModule extends BaseModule {
           );
         }
         await this.waitForShopOrdersTerminal(shopUsername, signal);
+        if (!this.isSuspended()) {
+          await this.runDueFollowUpsForShop(shopUsername, shopName, signal);
+        }
         setShopError(this.db, this.instanceId, shopUsername, null);
         return;
       } catch (error) {
@@ -1114,6 +1125,181 @@ export class ShopeeSubaccountModule extends BaseModule {
       signal.throwIfAborted();
       if (this.isSuspended()) return;
       await sleep(500, signal);
+    }
+  }
+
+  private async waitForTasksTerminal(
+    taskIds: string[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    while (taskIds.length > 0) {
+      signal.throwIfAborted();
+      if (this.isSuspended()) return;
+      const pending = this.db.all<{ id: string }>(
+        `SELECT id FROM sys_tasks
+           WHERE id IN (${taskIds.map(() => "?").join(",")})
+             AND status IN ('PENDING', 'RUNNING')`,
+        taskIds,
+      ).length;
+      if (pending === 0) return;
+      await sleep(500, signal);
+    }
+  }
+
+  private async runDueFollowUpsForShop(
+    shopUsername: string,
+    shopName: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const due = getDueFollowUpsForShop(this.db, this.instanceId, shopUsername);
+    if (!due.length) return;
+    const taskIds: string[] = [];
+    for (const followUp of due) {
+      signal.throwIfAborted();
+      if (this.isSuspended()) return;
+      if (
+        !canExecuteFollowUp(
+          followUp,
+          new Set(
+            getListedShops(this.db, this.instanceId).map((s) => s.shopUsername),
+          ),
+        )
+      ) {
+        continue;
+      }
+      const taskId = this.taskManager.enqueueTask({
+        moduleInstanceId: this.instanceId,
+        type: "sendFollowUp",
+        payload: {
+          orderId: followUp.orderId,
+          shopUsername,
+          shopName,
+        },
+      });
+      taskIds.push(taskId);
+    }
+    if (taskIds.length) {
+      this.logger.info(
+        `Enqueued ${taskIds.length} follow-up untuk toko ${shopUsername}`,
+      );
+      await this.waitForTasksTerminal(taskIds, signal);
+    }
+  }
+
+  async sendFollowUp(task: Task): Promise<void> {
+    const { orderId, shopUsername, shopName } = task.payload as {
+      orderId: string;
+      shopUsername?: string;
+      shopName?: string;
+    };
+    const followUp = getFollowUp(this.db, this.instanceId, orderId);
+    if (!followUp || followUp.status !== "pending") {
+      this.logger.info(`Skipping follow-up ${orderId}: tidak pending`);
+      return;
+    }
+    const expectedShopUsername = shopUsername ?? followUp.shopUsername;
+    const expectedShopName = shopName ?? followUp.shopName;
+    if (this.isSuspended()) return;
+
+    const registered = findListedShopByUsername(
+      this.db,
+      this.instanceId,
+      expectedShopUsername,
+    );
+    if (!registered) {
+      const message = SHOP_NOT_REGISTERED_MESSAGE(expectedShopUsername);
+      setFollowUpStatus(this.db, this.instanceId, orderId, "failed", message);
+      this.logger.warn(message);
+      return;
+    }
+
+    const messages = this.moduleConfig.follow_up_messages ?? [];
+    if (!messages.length) {
+      setFollowUpStatus(this.db, this.instanceId, orderId, "done", null);
+      return;
+    }
+
+    let page: Page | null = null;
+    let abortHandler: (() => void) | null = null;
+    let buyerUsername = "";
+    try {
+      task.signal.throwIfAborted();
+      const context = await this.getOrCreateContext("shopee");
+      task.signal.throwIfAborted();
+      page = await createShopeeSubaccountPage(context);
+      task.signal.throwIfAborted();
+      abortHandler = () => {
+        if (page && !page.isClosed()) void page.close().catch(() => {});
+      };
+      task.signal.addEventListener("abort", abortHandler, { once: true });
+
+      const phaseLabel = `sendFollowUp:${orderId}`;
+      await this.prepareOrderPage(
+        page,
+        orderId,
+        expectedShopUsername,
+        phaseLabel,
+        task.signal,
+      );
+      const { username, message: usernameErrorMsg } = await extractUsername(
+        page,
+        orderId,
+      );
+      buyerUsername = username;
+      if (usernameErrorMsg) this.logger.warn(usernameErrorMsg);
+      const chatOptions = {
+        signal: task.signal,
+        onCaptcha: async () => {
+          await this.handleCaptchaDuringPhase(
+            page as Page,
+            `${phaseLabel}:chat`,
+            ORDER_DETAIL_URL(orderId),
+            task.signal,
+          );
+        },
+      };
+      const current = getFollowUp(this.db, this.instanceId, orderId);
+      const startIndex = Math.min(
+        Math.max(current?.nextMessageIndex ?? 0, 0),
+        messages.length,
+      );
+      for (let index = startIndex; index < messages.length; index++) {
+        task.signal.throwIfAborted();
+        await ensureOrderChatOpen(page, buyerUsername, chatOptions);
+        await sendMiniChatMessage(page, messages[index], chatOptions);
+        updateFollowUpCheckpoint(this.db, this.instanceId, orderId, index + 1);
+      }
+      setFollowUpStatus(this.db, this.instanceId, orderId, "done", null);
+      this.logger.info(`Follow-up messages sent for order ${orderId}`);
+    } catch (error) {
+      if (task.signal.aborted) {
+        this.logger.warn(
+          `Follow-up ${orderId} dibatalkan; sisa pesan tetap pending`,
+        );
+        throw error;
+      }
+      if (isBrowserDisconnectError(error)) throw error;
+      if (error instanceof ShopNotRegisteredError) {
+        setFollowUpStatus(
+          this.db,
+          this.instanceId,
+          orderId,
+          "failed",
+          error.message,
+        );
+        this.logger.warn(error.message);
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      // Transient failures keep the follow-up pending for the next shop visit.
+      setFollowUpStatus(this.db, this.instanceId, orderId, "pending", message);
+      this.logger.warn(
+        `Follow-up ${orderId} (${expectedShopName}/${buyerUsername}) gagal sementara (tetap pending): ${message}`,
+      );
+      return;
+    } finally {
+      if (abortHandler) task.signal.removeEventListener("abort", abortHandler);
+      if (page && !page.isClosed()) await page.close().catch(() => {});
     }
   }
 

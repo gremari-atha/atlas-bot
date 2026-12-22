@@ -594,6 +594,16 @@ export function getDueFollowUpsForShop(
   );
 }
 
+export function canExecuteFollowUp(
+  followUp: FollowUpRecord,
+  listedShopUsernames: Set<string>,
+): boolean {
+  return (
+    followUp.status === "pending" &&
+    listedShopUsernames.has(followUp.shopUsername)
+  );
+}
+
 export function updateFollowUpCheckpoint(
   db: Database,
   instanceId: string,
