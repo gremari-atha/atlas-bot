@@ -15,6 +15,7 @@ export interface ModuleDependencies {
   taskManager: import("../core/TaskManager.ts").TaskManager;
   apiBaseUrl: string;
   authCredentials: AuthCredentials;
+  attention?: import("../core/AttentionService.ts").AttentionService;
 }
 
 export type ModuleFactory = (

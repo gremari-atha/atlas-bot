@@ -22,6 +22,7 @@ import {
   recycleGlobalBrowser,
 } from "../utils/browser.js";
 import { getAbortReason } from "../utils/time.js";
+import { AttentionService } from "./AttentionService.js";
 import type { AuthCredentials } from "./auth.js";
 import type { BaseModule } from "./BaseModule.js";
 import type { Database } from "./Database.js";
@@ -75,6 +76,7 @@ export class TaskManager {
   private db: Database;
   private logger: Logger;
   private eventBus: EventBus;
+  private readonly attentionService: AttentionService;
 
   private modules: Map<string, RegisteredModule> = new Map();
   private runningTasks: Map<string, ActiveTask> = new Map();
@@ -120,9 +122,14 @@ export class TaskManager {
     this.eventBus = eventBus;
     this.authCredentials = authCredentials;
     this.apiBaseUrl = apiBaseUrl;
+    this.attentionService = new AttentionService(eventBus, logger);
     configureBrowserLaunchOptions({
       headless: config.app.headless ?? true,
     });
+  }
+
+  getAttentionService(): AttentionService {
+    return this.attentionService;
   }
 
   /**
@@ -1586,6 +1593,7 @@ export class TaskManager {
             taskManager: this,
             apiBaseUrl,
             authCredentials,
+            attention: this.attentionService,
           },
           moduleConfig.name,
           moduleConfig,

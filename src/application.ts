@@ -217,6 +217,7 @@ export class Application {
           taskManager: this.taskManager,
           apiBaseUrl: this.apiBaseUrl,
           authCredentials: this.authCredentials,
+          attention: this.taskManager.getAttentionService(),
         },
         moduleConfig.name,
         moduleConfig,

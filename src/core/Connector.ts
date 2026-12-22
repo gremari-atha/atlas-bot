@@ -213,6 +213,18 @@ export class Connector {
                     data.value,
                   );
                   break;
+                case "attention:respond":
+                case "attention:resend":
+                  this.eventBus.emit(event, data);
+                  break;
+                case "live-assist:join":
+                case "live-assist:leave":
+                case "live-assist:input":
+                case "live-assist:finish":
+                case "live-assist:cancel":
+                case "live-assist:viewer-left":
+                  this.eventBus.emit(event, data);
+                  break;
                 case "subscribe-event-ack":
                 case "unsubscribe-event-ack":
                 case "subscribe-email-context-ack":
