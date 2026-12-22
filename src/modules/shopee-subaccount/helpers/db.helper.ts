@@ -54,6 +54,16 @@ export function ensureRuntimeStateColumns(db: Database): void {
   if (!shopColumns.has("lastError")) {
     db.exec("ALTER TABLE shopee_subaccount_shops ADD COLUMN lastError TEXT");
   }
+  const orderColumns = new Set(
+    db
+      .all<{ name: string }>("PRAGMA table_info(shopee_subaccount_orders)")
+      .map(({ name }) => name),
+  );
+  if (!orderColumns.has("messagesSent")) {
+    db.exec(
+      "ALTER TABLE shopee_subaccount_orders ADD COLUMN messagesSent INTEGER NOT NULL DEFAULT 0",
+    );
+  }
 }
 
 // ============================================================================
@@ -432,6 +442,20 @@ export function claimOrderForProcessing(
   return result.changes > 0;
 }
 
+export function updateOrderMessagesSent(
+  db: Database,
+  instanceId: string,
+  orderId: string,
+  messagesSent: number,
+): void {
+  db.run(
+    `UPDATE shopee_subaccount_orders
+     SET messagesSent = ?, updatedAt = ?
+     WHERE module_instance_id = ? AND orderId = ?`,
+    [messagesSent, new Date().toISOString(), instanceId, orderId],
+  );
+}
+
 export function releaseOrderForRetry(
   db: Database,
   instanceId: string,
@@ -657,10 +681,7 @@ export function markMissingShopFollowUpsFailed(
 // Chat / auto-reply
 // ============================================================================
 
-export function getChatRecords(
-  db: Database,
-  instanceId: string,
-): ChatRecord[] {
+export function getChatRecords(db: Database, instanceId: string): ChatRecord[] {
   return db.all<ChatRecord>(
     `SELECT * FROM shopee_subaccount_chat WHERE module_instance_id = ?`,
     [instanceId],

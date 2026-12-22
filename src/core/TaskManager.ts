@@ -178,6 +178,10 @@ export class TaskManager {
     };
   }
 
+  hasPausedInstances(): boolean {
+    return this.instancePauseCounts.size > 0;
+  }
+
   private resumeInstance(instanceId: string): void {
     const current = this.instancePauseCounts.get(instanceId) ?? 0;
     if (current <= 0) return;

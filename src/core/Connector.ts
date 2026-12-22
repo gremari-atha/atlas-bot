@@ -786,6 +786,12 @@ export class Connector {
     try {
       if (this.shuttingDown) throw new Error("Application is shutting down");
       await this.taskManager.setStandby(standby);
+      if (standby && this.taskManager.hasPausedInstances()) {
+        this.logger.warn(
+          "Standby ditunda karena module instance sedang di-pause (Live Assist aktif)",
+        );
+        return;
+      }
       const status = standby ? "STANDBY" : "ACTIVE";
       if (this.socket && this.isConnected) {
         this.socket.send(

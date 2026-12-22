@@ -13,6 +13,7 @@ export interface OrderRecord {
   status: OrderStatus;
   error: string | null;
   taskId: string | null;
+  messagesSent?: number;
   createdAt: string;
   updatedAt: string;
 }

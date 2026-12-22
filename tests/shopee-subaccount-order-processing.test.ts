@@ -14,6 +14,7 @@ import {
   getOrder,
   releaseOrderForRetry,
   scheduleFollowUp,
+  updateOrderMessagesSent,
   updateOrderStatus,
   upsertDiscoveredOrder,
 } from "../src/modules/shopee-subaccount/helpers/db.helper.js";
@@ -36,6 +37,7 @@ function createDb() {
       status TEXT NOT NULL,
       error TEXT,
       taskId TEXT,
+      messagesSent INTEGER NOT NULL DEFAULT 0,
       createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
       updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (orderId, module_instance_id)
@@ -91,6 +93,9 @@ test("order enqueue, claim, abort release and terminal states follow the queue c
       true,
     );
     assert.equal(getOrder(db, instanceId, "order-1")?.status, "processing");
+
+    updateOrderMessagesSent(db, instanceId, "order-1", 2);
+    assert.equal(getOrder(db, instanceId, "order-1")?.messagesSent, 2);
 
     // Abort returns the order to the queue instead of marking it failed.
     assert.equal(releaseOrderForRetry(db, instanceId, "order-1", taskId), true);

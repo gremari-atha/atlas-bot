@@ -34,6 +34,7 @@ export abstract class BaseModule {
   protected apiBaseUrl: string;
   protected authCredentials: AuthCredentials;
   protected attention: AttentionService;
+  private readonly ownsAttention: boolean;
 
   readonly instanceId: string;
   readonly config: ModuleConfig;
@@ -64,6 +65,7 @@ export abstract class BaseModule {
     this.taskManager = deps.taskManager;
     this.apiBaseUrl = deps.apiBaseUrl;
     this.authCredentials = deps.authCredentials;
+    this.ownsAttention = !deps.attention;
     this.attention =
       deps.attention ?? new AttentionService(deps.eventBus, deps.logger);
     this.instanceId = instanceId;
@@ -301,6 +303,7 @@ export abstract class BaseModule {
     this.cleanupPromise = (async () => {
       this.setRunning(false);
       this.eventBus.off("socket:status", this.socketStatusHandler);
+      if (this.ownsAttention) this.attention.dispose();
 
       await this.closeAllContexts();
 

@@ -57,6 +57,31 @@ follow_up_interval_days = 1
 follow_up_messages = ["Halo kak! Pesanan sudah kami kirimkan ya.", "Semoga barangnya sampai dengan selamat dan kakak menyukainya! 😊"]
 
 
+# THIS IS EXAMPLE TO USE SHOPEE SUBACCOUNT MODULE (login akun utama/sub akun,
+# ganti toko, proses pesanan, follow-up, auto-reply chat, Live Assist captcha).
+# [[modules]]
+# module = "shopee-subaccount"
+# name = "shopee-subaccount-1"
+# loop_intervals = { "order-discovery" = 10000, "auto-reply" = 30000 }
+# loginKey = "CHANGE_TO_YOUR_SHOPEE_LOGIN_KEY"
+# password = "CHANGE_TO_YOUR_SHOPEE_PASSWORD"
+# message_before = []
+# message_after = []
+# message_fallback = "Pesanan sedang kami proses, mohon ditunggu ya kak."
+# auto_reply_chat = true
+# reply_messages = ["Halo kak, terima kasih sudah menghubungi kami."]
+# follow_up = true
+# follow_up_interval_days = 1
+# follow_up_messages = ["Halo kak, pesanan sudah kami kirimkan."]
+# otp_timeout_seconds = 300
+# max_login_attempts = 3
+# live_assist_enabled = true
+# live_assist_timeout_seconds = 300
+# live_assist_fps = 2
+# live_assist_jpeg_quality = 58
+# live_assist_max_frame_kb = 650
+
+
 # THIS IS EXAMPLE TO USE NETFLIX MODULE, JUST RUN 1 NETFLIX MODULE EACH BOT INSTANCE.
 [[modules]]
 module = "netflix"

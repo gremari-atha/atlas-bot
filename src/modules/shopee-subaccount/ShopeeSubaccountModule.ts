@@ -88,6 +88,7 @@ import {
   setSuspendedState,
   syncShops,
   updateFollowUpCheckpoint,
+  updateOrderMessagesSent,
   updateOrderStatus,
   upsertDiscoveredOrder,
 } from "./helpers/db.helper.js";
@@ -206,6 +207,7 @@ export class ShopeeSubaccountModule extends BaseModule {
         status TEXT NOT NULL,
         error TEXT,
         taskId TEXT,
+        messagesSent INTEGER NOT NULL DEFAULT 0,
         createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
         updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (orderId, module_instance_id)
@@ -1720,11 +1722,27 @@ export class ShopeeSubaccountModule extends BaseModule {
             this.moduleConfig,
             messageTemplates,
           );
-          for (const message of messagesToSend) {
+          const latestOrder = getOrder(this.db, this.instanceId, orderId);
+          const startMessageIndex = Math.min(
+            Math.max(latestOrder?.messagesSent ?? 0, 0),
+            messagesToSend.length,
+          );
+          for (
+            let messageIndex = startMessageIndex;
+            messageIndex < messagesToSend.length;
+            messageIndex++
+          ) {
+            const message = messagesToSend[messageIndex];
             task.signal.throwIfAborted();
             await this.waitIfPaused(task.signal);
             await ensureOrderChatOpen(page, username, chatOptions);
             await sendMiniChatMessage(page, message, chatOptions);
+            updateOrderMessagesSent(
+              this.db,
+              this.instanceId,
+              orderId,
+              messageIndex + 1,
+            );
           }
 
           if (

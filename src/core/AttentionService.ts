@@ -97,23 +97,56 @@ export class AttentionService {
     { event: string; data: Record<string, unknown> }
   >();
   private connected = false;
+  private listenersAttached = false;
 
   constructor(
     private readonly eventBus: EventBus,
     private readonly logger: Logger,
-  ) {
-    this.eventBus.on("socket:status", (status: { isConnected: boolean }) => {
-      this.setConnected(status?.isConnected === true);
-    });
-    this.eventBus.on<AttentionResponseEvent>("attention:respond", (data) => {
-      void this.dispatchHandler(this.respondHandlers, "respond", data);
-    });
-    this.eventBus.on<AttentionResponseEvent>("attention:resend", (data) => {
-      void this.dispatchHandler(this.resendHandlers, "resend", data);
-    });
+  ) {}
+
+  private ensureListeners(): void {
+    if (this.listenersAttached) return;
+    this.listenersAttached = true;
+    this.eventBus.on("socket:status", this.socketStatusHandler);
+    this.eventBus.on("attention:respond", this.respondEventBusHandler);
+    this.eventBus.on("attention:resend", this.resendEventBusHandler);
+    // Ask Connector for the current socket state so a request created after
+    // the connection was established is sent immediately.
+    this.eventBus.emit("socket:request-status");
   }
 
+  dispose(): void {
+    if (!this.listenersAttached) return;
+    this.listenersAttached = false;
+    this.eventBus.off("socket:status", this.socketStatusHandler);
+    this.eventBus.off("attention:respond", this.respondEventBusHandler);
+    this.eventBus.off("attention:resend", this.resendEventBusHandler);
+  }
+
+  private readonly socketStatusHandler = (status: {
+    isConnected: boolean;
+  }): void => {
+    this.applyConnected(status?.isConnected === true);
+  };
+
+  private readonly respondEventBusHandler = (
+    data: AttentionResponseEvent,
+  ): void => {
+    void this.dispatchHandler(this.respondHandlers, "respond", data);
+  };
+
+  private readonly resendEventBusHandler = (
+    data: AttentionResponseEvent,
+  ): void => {
+    void this.dispatchHandler(this.resendHandlers, "resend", data);
+  };
+
   setConnected(connected: boolean): void {
+    this.ensureListeners();
+    this.applyConnected(connected);
+  }
+
+  private applyConnected(connected: boolean): void {
     const wasConnected = this.connected;
     this.connected = connected;
     if (connected && !wasConnected) {
@@ -127,6 +160,7 @@ export class AttentionService {
   }
 
   create(input: AttentionCreateInput): AttentionRequest {
+    this.ensureListeners();
     const now = new Date().toISOString();
     const request: AttentionRequest = {
       id: input.id ?? randomUUID(),
@@ -258,6 +292,7 @@ export class AttentionService {
     id: string,
     patch: AttentionUpdatePatch & { status?: AttentionStatus },
   ): void {
+    this.ensureListeners();
     const data: Record<string, unknown> = { id };
     if (patch.status !== undefined) data.status = patch.status;
     if (patch.title !== undefined) data.title = patch.title;
@@ -277,10 +312,12 @@ export class AttentionService {
   }
 
   onRespond(id: string, handler: Handler): void {
+    this.ensureListeners();
     this.respondHandlers.set(id, handler);
   }
 
   onResend(id: string, handler: Handler): void {
+    this.ensureListeners();
     this.resendHandlers.set(id, handler);
   }
 
