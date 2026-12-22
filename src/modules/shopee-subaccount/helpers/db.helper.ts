@@ -51,6 +51,9 @@ export function ensureRuntimeStateColumns(db: Database): void {
       "ALTER TABLE shopee_subaccount_shops ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
     );
   }
+  if (!shopColumns.has("lastError")) {
+    db.exec("ALTER TABLE shopee_subaccount_shops ADD COLUMN lastError TEXT");
+  }
 }
 
 // ============================================================================
@@ -275,6 +278,19 @@ export function getAllShops(db: Database, instanceId: string): ShopRecord[] {
      WHERE module_instance_id = ?
      ORDER BY position ASC, shopName ASC`,
     [instanceId],
+  );
+}
+
+export function setShopError(
+  db: Database,
+  instanceId: string,
+  shopUsername: string,
+  error: string | null,
+): void {
+  db.run(
+    `UPDATE shopee_subaccount_shops SET lastError = ?
+     WHERE module_instance_id = ? AND shopUsername = ?`,
+    [error, instanceId, shopUsername],
   );
 }
 

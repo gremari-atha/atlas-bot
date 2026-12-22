@@ -67,6 +67,7 @@ export function escapeRegExp(value: string): string {
 
 export function normalizeShopName(value: string): string {
   return value
+    .trim()
     .replace(/\s+/g, " ")
     .replace(/^\(ID\)\s*/i, "")
     .trim();

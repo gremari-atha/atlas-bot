@@ -12,9 +12,12 @@ import type {
 } from "../../types/module.type.js";
 import { sleep } from "../../utils/time.js";
 import {
-  MAX_OTP_ATTEMPTS,
+  MAX_RETRY_ATTEMPT,
+  ORDER_LIST_URL,
   OTP_REQUEST_PROMPT,
+  PORTAL_SHOP_URL,
   SELLER_HOME_URL,
+  SHOP_NOT_REGISTERED_MESSAGE,
   SUSPENDED_REASON_CREDENTIAL_INVALID,
   SUSPENDED_REASON_LOGIN_FAILED,
   URL_PATTERNS,
@@ -32,15 +35,19 @@ import {
   clearSuspendedState,
   computeCredentialHash,
   ensureRuntimeStateColumns,
-  getListedShops,
   getRuntimeState,
   incrementFailureCount,
   initializeRuntimeState,
+  markMissingShopFollowUpsFailed,
+  markMissingShopOrdersFailed,
   recoverOrphanedOrders,
   resetFailureCount,
   setNoticeRequestId,
+  setShopError,
   setSubmitRequestId,
   setSuspendedState,
+  syncShops,
+  upsertDiscoveredOrder,
 } from "./helpers/db.helper.js";
 import {
   assertLoggedInAsShop,
@@ -56,10 +63,18 @@ import {
   submitSubaccountCredentials,
   waitForCredentialOutcome,
 } from "./helpers/login.helper.js";
+import { extractOrderIds } from "./helpers/order.helper.js";
+import {
+  clickShopDetail,
+  readPortalShops,
+  waitForAccountInfoMatches,
+  waitForShopTable,
+} from "./helpers/shop.helper.js";
 import {
   evaluateOtpAttempt,
-  getAccountInfo,
   getOtpResendButton,
+  getSubaccountLoginInput,
+  isInvalidCredentialMessage,
   isVerifyCaptchaUrl,
   parseOtpResendSeconds,
   shouldResolveManualLogin,
@@ -78,6 +93,8 @@ export class ShopeeSubaccountModule extends BaseModule {
   private activeOtpRequestId: string | null = null;
   private orderPage: Page | null = null;
   private chatPage: Page | null = null;
+  private chatCriticalBusy = false;
+  private shopSwitchLease = false;
 
   constructor(
     deps: ModuleDependencies,
@@ -124,6 +141,7 @@ export class ShopeeSubaccountModule extends BaseModule {
         lastSeenAt DATETIME,
         listed INTEGER NOT NULL DEFAULT 1,
         position INTEGER NOT NULL DEFAULT 0,
+        lastError TEXT,
         PRIMARY KEY (module_instance_id, shopUsername)
       );
 
@@ -746,6 +764,64 @@ export class ShopeeSubaccountModule extends BaseModule {
   // Loop handlers (order-discovery implemented in ticket 05, auto-reply in 08)
   // ==========================================================================
 
+  private async waitForChatIdle(signal: AbortSignal): Promise<void> {
+    while (this.chatCriticalBusy) {
+      signal.throwIfAborted();
+      await sleep(100, signal);
+    }
+  }
+
+  private needsLoginSnapshot(snapshot: {
+    url: string;
+    otpInputVisible: boolean;
+    alertText: string | null;
+    accountInfoVisible: boolean;
+  }): boolean {
+    if (snapshot.accountInfoVisible) return false;
+    if (snapshot.otpInputVisible) return true;
+    if (snapshot.alertText && isInvalidCredentialMessage(snapshot.alertText)) {
+      return true;
+    }
+    return (
+      snapshot.url.includes("/seller/login") ||
+      snapshot.url.includes("accounts.shopee.co.id") ||
+      snapshot.url.includes("/signin/oauth") ||
+      snapshot.url.includes("account.seller.shopee.com")
+    );
+  }
+
+  protected async navigateWithLogin(
+    page: Page,
+    url: string,
+    phaseLabel: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForLoadState("domcontentloaded").catch(() => {});
+    let snapshot = await readLoginOutcomeSnapshot(page);
+    let loginInputVisible = await getSubaccountLoginInput(page)
+      .isVisible()
+      .catch(() => false);
+    if (this.needsLoginSnapshot(snapshot) || loginInputVisible) {
+      await this.ensureAuthenticated(signal);
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await page.waitForLoadState("domcontentloaded").catch(() => {});
+      snapshot = await readLoginOutcomeSnapshot(page);
+      loginInputVisible = await getSubaccountLoginInput(page)
+        .isVisible()
+        .catch(() => false);
+      if (loginInputVisible) {
+        // Single-flight login already succeeded; retry once more.
+        await page.goto(url, { waitUntil: "domcontentloaded" });
+        snapshot = await readLoginOutcomeSnapshot(page);
+      }
+    }
+    if (snapshot.captchaModalVisible || isVerifyCaptchaUrl(page.url())) {
+      await this.handleCaptchaDuringPhase(page, phaseLabel, url, signal);
+    }
+  }
+
   protected async runOrderDiscovery(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     if (this.isSuspended()) return;
@@ -754,11 +830,214 @@ export class ShopeeSubaccountModule extends BaseModule {
       this.orderPage = await createShopeeSubaccountPage(context);
     }
     const page = this.orderPage;
-    await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
-    const snapshot = await readLoginOutcomeSnapshot(page);
-    if (classifyLoginOutcome(snapshot) !== "success") {
-      await this.ensureAuthenticated(signal);
-      await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
+
+    await this.navigateWithLogin(
+      page,
+      PORTAL_SHOP_URL,
+      "order-discovery:portal",
+      signal,
+    );
+    let tableReady = await waitForShopTable(page, 30_000);
+    if (!tableReady) {
+      if (
+        isVerifyCaptchaUrl(page.url()) ||
+        (await readLoginOutcomeSnapshot(page)).captchaModalVisible
+      ) {
+        await this.handleCaptchaDuringPhase(
+          page,
+          "order-discovery:portal",
+          PORTAL_SHOP_URL,
+          signal,
+        );
+        tableReady = await waitForShopTable(page, 15_000);
+      }
+    }
+    if (!tableReady) {
+      this.logger.warn(
+        "Tabel toko /portal/shop tidak ditemukan; siklus dilewati",
+      );
+      return;
+    }
+
+    const parsedShops = await readPortalShops(page);
+    const sync = syncShops(this.db, this.instanceId, parsedShops);
+    if (sync.removed.length > 0) {
+      const missingUsernames = sync.removed.map((shop) => shop.shopUsername);
+      for (const username of missingUsernames) {
+        this.logger.warn(SHOP_NOT_REGISTERED_MESSAGE(username));
+      }
+      markMissingShopFollowUpsFailed(
+        this.db,
+        this.instanceId,
+        missingUsernames,
+        SHOP_NOT_REGISTERED_MESSAGE,
+      );
+      markMissingShopOrdersFailed(
+        this.db,
+        this.instanceId,
+        missingUsernames,
+        SHOP_NOT_REGISTERED_MESSAGE,
+      );
+    }
+
+    for (const shop of sync.listed) {
+      signal.throwIfAborted();
+      if (this.isSuspended()) return;
+      await this.waitForChatIdle(signal);
+      this.shopSwitchLease = true;
+      try {
+        await this.visitShopForOrders(
+          page,
+          shop.shopUsername,
+          shop.shopName,
+          signal,
+        );
+      } finally {
+        this.shopSwitchLease = false;
+      }
+    }
+  }
+
+  private async visitShopForOrders(
+    page: Page,
+    shopUsername: string,
+    shopName: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let lastError: string | null = null;
+    for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPT; attempt++) {
+      signal.throwIfAborted();
+      if (this.isSuspended()) return;
+      try {
+        await this.navigateWithLogin(
+          page,
+          PORTAL_SHOP_URL,
+          "order-discovery:portal",
+          signal,
+        );
+        const tableReady = await waitForShopTable(page, 30_000);
+        if (!tableReady) {
+          throw new Error("Tabel toko /portal/shop tidak siap");
+        }
+        await clickShopDetail(page, shopUsername);
+        const matched = await waitForAccountInfoMatches(
+          page,
+          shopUsername,
+          30_000,
+          {
+            signal,
+            onCaptcha: async () => {
+              await this.handleCaptchaDuringPhase(
+                page,
+                `order-discovery:${shopUsername}:shop-detail`,
+                SELLER_HOME_URL,
+                signal,
+              );
+            },
+            onLoginNeeded: async () => {
+              await this.ensureAuthenticated(signal);
+              await page.goto(PORTAL_SHOP_URL, {
+                waitUntil: "domcontentloaded",
+              });
+            },
+          },
+        );
+        if (!matched) {
+          throw new ShopMismatchError(
+            `Toko aktif tidak cocok dengan ${shopUsername} setelah klik Detail`,
+          );
+        }
+
+        await this.navigateWithLogin(
+          page,
+          ORDER_LIST_URL,
+          `order-discovery:${shopUsername}:order-list`,
+          signal,
+        );
+        let orderMatched = await waitForAccountInfoMatches(
+          page,
+          shopUsername,
+          15_000,
+          {
+            signal,
+            onCaptcha: async () => {
+              await this.handleCaptchaDuringPhase(
+                page,
+                `order-discovery:${shopUsername}:order-list`,
+                ORDER_LIST_URL,
+                signal,
+              );
+            },
+          },
+        );
+        if (!orderMatched) {
+          await page.reload({ waitUntil: "domcontentloaded" });
+          const snapshot = await readLoginOutcomeSnapshot(page);
+          if (snapshot.captchaModalVisible || isVerifyCaptchaUrl(page.url())) {
+            await this.handleCaptchaDuringPhase(
+              page,
+              `order-discovery:${shopUsername}:order-list-reload`,
+              ORDER_LIST_URL,
+              signal,
+            );
+          }
+          orderMatched = await waitForAccountInfoMatches(
+            page,
+            shopUsername,
+            15_000,
+            {
+              signal,
+              onCaptcha: async () => {
+                await this.handleCaptchaDuringPhase(
+                  page,
+                  `order-discovery:${shopUsername}:order-list-reload`,
+                  ORDER_LIST_URL,
+                  signal,
+                );
+              },
+            },
+          );
+        }
+        if (!orderMatched) {
+          throw new ShopMismatchError(
+            `Toko aktif tidak cocok dengan ${shopUsername} di halaman order`,
+          );
+        }
+
+        const { orderIds, message } = await extractOrderIds(page);
+        if (message) this.logger.warn(message);
+        let inserted = 0;
+        for (const orderId of orderIds) {
+          if (
+            upsertDiscoveredOrder(this.db, this.instanceId, {
+              orderId,
+              shopUsername,
+              shopName,
+            })
+          ) {
+            inserted++;
+          }
+        }
+        if (inserted > 0) {
+          this.logger.info(
+            `Menemukan ${inserted} order baru untuk toko ${shopUsername}`,
+          );
+        }
+        setShopError(this.db, this.instanceId, shopUsername, null);
+        return;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        lastError = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Gagal mengunjungi toko ${shopUsername} (percobaan ${attempt}/${MAX_RETRY_ATTEMPT}): ${lastError}`,
+        );
+      }
+    }
+    if (lastError) {
+      setShopError(this.db, this.instanceId, shopUsername, lastError);
+      this.logger.error(
+        `Toko ${shopUsername} gagal diproses setelah ${MAX_RETRY_ATTEMPT} percobaan: ${lastError}`,
+      );
     }
   }
 
