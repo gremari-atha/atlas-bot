@@ -200,8 +200,10 @@ export async function ensureWebchatReady(
     allowRecoveryReload?: boolean;
   } = {},
 ): Promise<void> {
+  if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
   const trigger = getModeTrigger(page);
   await trigger.waitFor({ state: "visible", timeout: 30_000 });
+  if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
   let mode = ((await trigger.innerText().catch(() => "")) ?? "").trim();
   let switched = false;
   if (!/Mode Respon/i.test(mode)) {

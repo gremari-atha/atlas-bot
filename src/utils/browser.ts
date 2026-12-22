@@ -32,6 +32,7 @@ function launchCamoucat(options: LaunchOptions): Promise<Browser> {
   return Camoucat({
     ...options,
     headless: options.headless ?? true,
+    enable_cache: true,
     os,
     locale: "id-ID",
     config: { timezone: "Asia/Jakarta" },

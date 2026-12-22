@@ -92,6 +92,11 @@ import {
   upsertDiscoveredOrder,
 } from "./helpers/db.helper.js";
 import {
+  detectCaptcha,
+  type LiveAssistContext,
+  LiveAssistController,
+} from "./helpers/live-assist.helper.js";
+import {
   assertLoggedInAsShop,
   classifyLoginOutcome,
   computeLoginBackoffMs,
@@ -158,6 +163,7 @@ export class ShopeeSubaccountModule extends BaseModule {
   private chatPage: Page | null = null;
   private chatCriticalBusy = false;
   private shopSwitchLease = false;
+  private readonly liveAssistController: LiveAssistController;
 
   constructor(
     deps: ModuleDependencies,
@@ -166,6 +172,14 @@ export class ShopeeSubaccountModule extends BaseModule {
   ) {
     super(deps, instanceId, config);
     this.moduleConfig = config as unknown as ShopeeSubaccountConfig;
+    this.liveAssistController = new LiveAssistController({
+      eventBus: this.eventBus,
+      attention: this.attention,
+      logger: this.logger,
+      instanceId: this.instanceId,
+      config: this.moduleConfig,
+      pauseInstance: () => this.taskManager.pauseInstance(this.instanceId),
+    });
   }
 
   // ==========================================================================
@@ -297,6 +311,7 @@ export class ShopeeSubaccountModule extends BaseModule {
 
   async stop(): Promise<void> {
     this.lifecycleController.abort();
+    this.liveAssistController.dispose();
     if (this.activeOtpRequestId) {
       const id = this.activeOtpRequestId;
       this.activeOtpRequestId = null;
@@ -555,6 +570,13 @@ export class ShopeeSubaccountModule extends BaseModule {
         SELLER_HOME_URL,
         signal,
       );
+      const afterCaptcha = await readLoginOutcomeSnapshot(page);
+      const afterOutcome = classifyLoginOutcome(afterCaptcha);
+      if (afterOutcome === "success") return;
+      if (afterOutcome === "otp") {
+        await this.handleOtpLogin(page, signal);
+        return;
+      }
     }
 
     await submitSubaccountCredentials(
@@ -575,15 +597,24 @@ export class ShopeeSubaccountModule extends BaseModule {
       case "otp":
         await this.handleOtpLogin(page, signal);
         return;
-      case "captcha":
+      case "captcha": {
         await this.handleCaptchaDuringPhase(
           page,
           "login",
           SELLER_HOME_URL,
           signal,
         );
-        await this.handleOtpLogin(page, signal).catch(() => {});
-        return;
+        const afterCaptcha = await readLoginOutcomeSnapshot(page);
+        const afterOutcome = classifyLoginOutcome(afterCaptcha);
+        if (afterOutcome === "success") return;
+        if (afterOutcome === "otp") {
+          await this.handleOtpLogin(page, signal);
+          return;
+        }
+        throw new LoginCycleFailedError(
+          "Login tidak berlanjut setelah captcha diselesaikan",
+        );
+      }
       default:
         throw new LoginCycleFailedError(
           "Halaman login Shopee tidak merespons setelah submit kredensial",
@@ -599,10 +630,64 @@ export class ShopeeSubaccountModule extends BaseModule {
     page: Page,
     phaseLabel: string,
     destinationUrl: string,
-    _signal: AbortSignal,
+    signal: AbortSignal,
   ): Promise<void> {
-    this.logger.warn(`Captcha terdeteksi pada fase ${phaseLabel}`);
-    await handleCaptchaFallback(page, destinationUrl);
+    const detection = await detectCaptcha(page);
+    if (!detection.detected) return;
+    if (!this.liveAssistController.isEnabled()) {
+      this.logger.warn(
+        `Captcha terdeteksi pada fase ${phaseLabel}; live assist nonaktif, memakai fallback`,
+      );
+      await handleCaptchaFallback(page, destinationUrl);
+      return;
+    }
+    const context: LiveAssistContext = {
+      pageLabel: phaseLabel,
+      phase: phaseLabel,
+    };
+    const orderMatch = phaseLabel.match(/(?:processOrder|sendFollowUp):(\d+)/);
+    if (orderMatch) context.orderId = orderMatch[1];
+    const shopMatch = phaseLabel.match(/order-discovery:([A-Za-z0-9._-]+)/);
+    if (shopMatch && shopMatch[1] !== "portal") {
+      context.shopUsername = shopMatch[1];
+      context.shopName = findListedShopByUsername(
+        this.db,
+        this.instanceId,
+        shopMatch[1],
+      )?.shopName;
+    }
+    while (!signal.aborted) {
+      const current = await detectCaptcha(page);
+      if (!current.detected) return;
+      if (this.liveAssistController.active) {
+        await this.liveAssistController.waitForActive(signal);
+        continue;
+      }
+      const result = await this.liveAssistController.run(
+        page,
+        context,
+        current.captchaType ?? "modal",
+        signal,
+      );
+      if (result === "aborted") throw new TaskAbortedError("Aborted");
+      if (result === "cancelled" || result === "expired") {
+        this.logger.warn(
+          `Live assist ${result} pada ${phaseLabel}; menjalankan fallback captcha`,
+        );
+        await handleCaptchaFallback(page, destinationUrl);
+        return;
+      }
+      // resolved or forced: re-check whether captcha still exists before
+      // continuing; a forced finish on a still-open captcha creates a new request.
+      await sleep(400, signal);
+    }
+  }
+
+  protected async waitIfPaused(signal: AbortSignal): Promise<void> {
+    while (this.liveAssistController.active) {
+      signal.throwIfAborted();
+      await sleep(150, signal);
+    }
   }
 
   private async handleOtpLogin(page: Page, signal: AbortSignal): Promise<void> {
@@ -679,6 +764,12 @@ export class ShopeeSubaccountModule extends BaseModule {
         }
         if (result.outcome === "captcha") {
           try {
+            await this.handleCaptchaDuringPhase(
+              page,
+              "login:otp",
+              SELLER_HOME_URL,
+              signal,
+            );
             await finishLoginAfterOtp(page, signal);
             completeSuccess("bot", "Login sukses via OTP dashboard");
             return;
@@ -785,6 +876,12 @@ export class ShopeeSubaccountModule extends BaseModule {
           ) {
             // Manual OTP verification may land on /verify/captcha.
             try {
+              await this.handleCaptchaDuringPhase(
+                page,
+                "login:otp-manual",
+                SELLER_HOME_URL,
+                signal,
+              );
               await finishLoginAfterOtp(page, signal);
               completeSuccess("manual", "OTP manual selesai di browser");
               break;
@@ -890,6 +987,7 @@ export class ShopeeSubaccountModule extends BaseModule {
   protected async runOrderDiscovery(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     if (this.isSuspended()) return;
+    await this.waitIfPaused(signal);
     const context = await this.getOrCreateContext("shopee");
     if (!this.orderPage || this.orderPage.isClosed()) {
       this.orderPage = await createShopeeSubaccountPage(context);
@@ -973,6 +1071,7 @@ export class ShopeeSubaccountModule extends BaseModule {
     for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPT; attempt++) {
       signal.throwIfAborted();
       if (this.isSuspended()) return;
+      await this.waitIfPaused(signal);
       try {
         await this.navigateWithLogin(
           page,
@@ -983,6 +1082,14 @@ export class ShopeeSubaccountModule extends BaseModule {
         const tableReady = await waitForShopTable(page, 30_000);
         if (!tableReady) {
           throw new Error("Tabel toko /portal/shop tidak siap");
+        }
+        if ((await detectCaptcha(page)).detected) {
+          await this.handleCaptchaDuringPhase(
+            page,
+            `order-discovery:${shopUsername}:portal`,
+            PORTAL_SHOP_URL,
+            signal,
+          );
         }
         await clickShopDetail(page, shopUsername);
         const matched = await waitForAccountInfoMatches(
@@ -1141,6 +1248,7 @@ export class ShopeeSubaccountModule extends BaseModule {
     ) {
       signal.throwIfAborted();
       if (this.isSuspended()) return;
+      await this.waitIfPaused(signal);
       await sleep(500, signal);
     }
   }
@@ -1152,6 +1260,7 @@ export class ShopeeSubaccountModule extends BaseModule {
     while (taskIds.length > 0) {
       signal.throwIfAborted();
       if (this.isSuspended()) return;
+      await this.waitIfPaused(signal);
       const pending = this.db.all<{ id: string }>(
         `SELECT id FROM sys_tasks
            WHERE id IN (${taskIds.map(() => "?").join(",")})
@@ -1275,6 +1384,14 @@ export class ShopeeSubaccountModule extends BaseModule {
           );
         },
       };
+      if ((await detectCaptcha(page)).detected) {
+        await this.handleCaptchaDuringPhase(
+          page,
+          `${phaseLabel}:before-chat`,
+          ORDER_DETAIL_URL(orderId),
+          task.signal,
+        );
+      }
       const current = getFollowUp(this.db, this.instanceId, orderId);
       const startIndex = Math.min(
         Math.max(current?.nextMessageIndex ?? 0, 0),
@@ -1282,6 +1399,7 @@ export class ShopeeSubaccountModule extends BaseModule {
       );
       for (let index = startIndex; index < messages.length; index++) {
         task.signal.throwIfAborted();
+        await this.waitIfPaused(task.signal);
         await ensureOrderChatOpen(page, buyerUsername, chatOptions);
         await sendMiniChatMessage(page, messages[index], chatOptions);
         updateFollowUpCheckpoint(this.db, this.instanceId, orderId, index + 1);
@@ -1380,6 +1498,7 @@ export class ShopeeSubaccountModule extends BaseModule {
       releaseOrderForRetry(this.db, this.instanceId, orderId, task.id);
       return;
     }
+    await this.waitIfPaused(task.signal);
     if (!claimOrderForProcessing(this.db, this.instanceId, orderId, task.id)) {
       this.logger.info(`Skipping order ${orderId}: sudah diklaim task lain`);
       return;
@@ -1428,6 +1547,15 @@ export class ShopeeSubaccountModule extends BaseModule {
       for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPT; attempt++) {
         try {
           task.signal.throwIfAborted();
+          await this.waitIfPaused(task.signal);
+          if ((await detectCaptcha(page)).detected) {
+            await this.handleCaptchaDuringPhase(
+              page,
+              `${phaseLabel}:order-state`,
+              ORDER_DETAIL_URL(orderId),
+              task.signal,
+            );
+          }
           const orderState = await checkOrderState(page);
           if (orderState === "processed") {
             const stateText = (
@@ -1461,7 +1589,24 @@ export class ShopeeSubaccountModule extends BaseModule {
 
           let jasaKirim = "";
           if (orderStatus !== "processing") {
+            await this.waitIfPaused(task.signal);
+            if ((await detectCaptcha(page)).detected) {
+              await this.handleCaptchaDuringPhase(
+                page,
+                `${phaseLabel}:shipping`,
+                ORDER_DETAIL_URL(orderId),
+                task.signal,
+              );
+            }
             jasaKirim = await processShipping(page, task.signal);
+            if ((await detectCaptcha(page)).detected) {
+              await this.handleCaptchaDuringPhase(
+                page,
+                `${phaseLabel}:shipping-after`,
+                ORDER_DETAIL_URL(orderId),
+                task.signal,
+              );
+            }
             updateOrderStatus(
               this.db,
               this.instanceId,
@@ -1577,6 +1722,7 @@ export class ShopeeSubaccountModule extends BaseModule {
           );
           for (const message of messagesToSend) {
             task.signal.throwIfAborted();
+            await this.waitIfPaused(task.signal);
             await ensureOrderChatOpen(page, username, chatOptions);
             await sendMiniChatMessage(page, message, chatOptions);
           }
@@ -1733,6 +1879,7 @@ export class ShopeeSubaccountModule extends BaseModule {
       signal.throwIfAborted();
       await sleep(100, signal);
     }
+    await this.waitIfPaused(signal);
     this.chatCriticalBusy = true;
     try {
       const context = await this.getOrCreateContext("shopee");
@@ -1784,6 +1931,14 @@ export class ShopeeSubaccountModule extends BaseModule {
         },
       };
       await ensureWebchatReady(page, chatOptions);
+      if ((await detectCaptcha(page)).detected) {
+        await this.handleCaptchaDuringPhase(
+          page,
+          "auto-reply:before-scan",
+          WEBCHAT_URL,
+          signal,
+        );
+      }
 
       const pendingKeys = new Set(
         getChatRecords(this.db, this.instanceId)
@@ -1795,6 +1950,7 @@ export class ShopeeSubaccountModule extends BaseModule {
       for (const candidate of candidates) {
         signal.throwIfAborted();
         if (this.isSuspended()) return;
+        await this.waitIfPaused(signal);
         const shop = findListedShopByName(
           this.db,
           this.instanceId,
@@ -1862,7 +2018,9 @@ export class ShopeeSubaccountModule extends BaseModule {
       null,
     );
     try {
+      await this.waitIfPaused(options.signal);
       await clickChatRowAndWaitReady(page, username, shopName, options);
+      await this.waitIfPaused(options.signal);
       const headerOk = await verifyWebchatConversation(
         page,
         username,
@@ -1898,6 +2056,7 @@ export class ShopeeSubaccountModule extends BaseModule {
       }
       for (const message of replyMessages) {
         options.signal.throwIfAborted();
+        await this.waitIfPaused(options.signal);
         await sendWebchatReplyMessage(page, message, options);
       }
       saveChatReply(this.db, this.instanceId, username, shopName, shopUsername);

@@ -68,6 +68,8 @@ interface ActiveTask {
   task: Task;
   controller: AbortController;
   timeout: NodeJS.Timeout | null;
+  timeoutRemainingMs: number;
+  timeoutStartedAt: number;
   settlement: Promise<void>;
 }
 
@@ -80,6 +82,7 @@ export class TaskManager {
 
   private modules: Map<string, RegisteredModule> = new Map();
   private runningTasks: Map<string, ActiveTask> = new Map();
+  private instancePauseCounts: Map<string, number> = new Map();
   private isRunning: boolean = false;
   private processInterval: NodeJS.Timeout | null = null;
 
@@ -130,6 +133,91 @@ export class TaskManager {
 
   getAttentionService(): AttentionService {
     return this.attentionService;
+  }
+
+  /**
+   * Pause one module instance (used by Live Assist): loops/tasks of the
+   * instance do not advance and running task timeouts are frozen until resume.
+   */
+  pauseInstance(instanceId: string): () => void {
+    const current = this.instancePauseCounts.get(instanceId) ?? 0;
+    this.instancePauseCounts.set(instanceId, current + 1);
+    if (current === 0) {
+      for (const active of this.runningTasks.values()) {
+        if (
+          active.task.moduleInstanceId === instanceId &&
+          active.timeout &&
+          !active.controller.signal.aborted
+        ) {
+          const elapsed = Date.now() - active.timeoutStartedAt;
+          active.timeoutRemainingMs = Math.max(
+            0,
+            active.timeoutRemainingMs - elapsed,
+          );
+          clearTimeout(active.timeout);
+          active.timeout = null;
+        }
+      }
+      for (const loop of this.loops.values()) {
+        if (loop.moduleInstanceId !== instanceId) continue;
+        if (loop.timeout) {
+          clearTimeout(loop.timeout);
+          loop.timeout = null;
+        }
+        if (!loop.execution && loop.state !== "stopped") {
+          loop.state = "paused";
+        }
+      }
+      this.logger.info(`Module instance paused: ${instanceId}`);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.resumeInstance(instanceId);
+    };
+  }
+
+  private resumeInstance(instanceId: string): void {
+    const current = this.instancePauseCounts.get(instanceId) ?? 0;
+    if (current <= 0) return;
+    if (current > 1) {
+      this.instancePauseCounts.set(instanceId, current - 1);
+      return;
+    }
+    this.instancePauseCounts.delete(instanceId);
+    for (const active of this.runningTasks.values()) {
+      if (
+        active.task.moduleInstanceId === instanceId &&
+        !active.timeout &&
+        !active.controller.signal.aborted
+      ) {
+        if (active.timeoutRemainingMs <= 0) {
+          active.timeoutRemainingMs = this.config.app.task_timeout_ms;
+        }
+        this.armTaskTimeout(active);
+      }
+    }
+    for (const loop of this.loops.values()) {
+      if (
+        loop.moduleInstanceId === instanceId &&
+        loop.state === "paused" &&
+        !loop.timeout &&
+        !loop.execution
+      ) {
+        this.scheduleLoop(loop);
+      }
+    }
+    this.logger.info(`Module instance resumed: ${instanceId}`);
+  }
+
+  private armTaskTimeout(active: ActiveTask): void {
+    if (active.controller.signal.aborted) return;
+    active.timeoutStartedAt = Date.now();
+    active.timeout = setTimeout(
+      () => this.handleTaskTimeout(active.task.id),
+      active.timeoutRemainingMs,
+    );
   }
 
   /**
@@ -634,6 +722,7 @@ export class TaskManager {
     for (const row of pendingRows) {
       if (!this.isRunning || this.lifecycleState !== "ACTIVE") break;
       if (dispatched >= availableSlots) break;
+      if (this.instancePauseCounts.has(row.module_instance_id)) continue;
       // Check if module exists
       const module = this.getModule(row.module_instance_id);
       if (!module) {
@@ -737,13 +826,12 @@ export class TaskManager {
       task,
       controller,
       timeout: null,
+      timeoutRemainingMs: this.config.app.task_timeout_ms,
+      timeoutStartedAt: Date.now(),
       settlement: Promise.resolve(),
     };
     this.runningTasks.set(task.id, active);
-    active.timeout = setTimeout(
-      () => this.handleTaskTimeout(task.id),
-      this.config.app.task_timeout_ms,
-    );
+    this.armTaskTimeout(active);
 
     this.logger.info(
       `Executing task: ${task.id} (${task.type}) for ${task.moduleInstanceId}`,
@@ -1168,6 +1256,12 @@ export class TaskManager {
 
   private async performBrowserRecycle(): Promise<void> {
     if (this.lifecycleState !== "ACTIVE") return;
+    if (this.instancePauseCounts.size > 0) {
+      this.logger.warn(
+        "Browser recycle ditunda karena ada module instance yang di-pause (Live Assist aktif)",
+      );
+      return;
+    }
     this.lifecycleState = "RECYCLING";
     this.maintenanceType = "RECYCLE";
     this.maintenanceStartedAt = new Date().toISOString();
@@ -1257,6 +1351,12 @@ export class TaskManager {
 
   private async performVacuum(vacuumDate: string): Promise<void> {
     if (!this.isRunning || this.lifecycleState !== "ACTIVE") return;
+    if (this.instancePauseCounts.size > 0) {
+      this.logger.warn(
+        "SQLite VACUUM ditunda karena ada module instance yang di-pause (Live Assist aktif)",
+      );
+      return;
+    }
     this.lifecycleState = "MAINTENANCE";
     this.maintenanceType = "VACUUM";
     this.maintenanceStartedAt = new Date().toISOString();
@@ -1377,6 +1477,12 @@ export class TaskManager {
   private async performSetStandby(standby: boolean): Promise<void> {
     if (standby) {
       if (this.lifecycleState === "STANDBY") return;
+      if (this.instancePauseCounts.size > 0) {
+        this.logger.warn(
+          "Permintaan standby ditunda karena ada module instance yang di-pause (Live Assist aktif)",
+        );
+        return;
+      }
       if (this.lifecycleState !== "ACTIVE") {
         throw new Error(
           `Cannot enter standby from lifecycle state ${this.lifecycleState}`,
