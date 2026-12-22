@@ -250,6 +250,32 @@ export class AttentionService {
     this.resendHandlers.delete(id);
   }
 
+  /**
+   * Send an update for a request that is not tracked in this process (for
+   * example a notice resolved by a hot-reloaded module instance).
+   */
+  updateDetached(
+    id: string,
+    patch: AttentionUpdatePatch & { status?: AttentionStatus },
+  ): void {
+    const data: Record<string, unknown> = { id };
+    if (patch.status !== undefined) data.status = patch.status;
+    if (patch.title !== undefined) data.title = patch.title;
+    if (patch.prompt !== undefined) data.prompt = patch.prompt;
+    if (patch.payload !== undefined) data.payload = patch.payload;
+    if (patch.attempt !== undefined) data.attempt = patch.attempt;
+    if (patch.clearError) data.clearError = true;
+    if (patch.lastError !== undefined) data.lastError = patch.lastError;
+    if (patch.expiresAt !== undefined)
+      data.expiresAt = toIso(patch.expiresAt) ?? null;
+    if (patch.resolvedAt !== undefined)
+      data.resolvedAt = toIso(patch.resolvedAt) ?? null;
+    if (patch.resolvedBy !== undefined) data.resolvedBy = patch.resolvedBy;
+    if (patch.resolvedNote !== undefined)
+      data.resolvedNote = patch.resolvedNote;
+    this.queueOrSend("bot:attention-update", data);
+  }
+
   onRespond(id: string, handler: Handler): void {
     this.respondHandlers.set(id, handler);
   }
