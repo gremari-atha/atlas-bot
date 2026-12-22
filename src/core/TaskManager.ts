@@ -14,6 +14,7 @@ import type {
 import type { Task, TaskInput, TaskSource } from "../types/task.type.js";
 import {
   closeGlobalBrowser,
+  configureBrowserLaunchOptions,
   getBrowserManagerStatus,
   isBrowserDisconnectError,
   onBrowserDisconnect,
@@ -119,6 +120,9 @@ export class TaskManager {
     this.eventBus = eventBus;
     this.authCredentials = authCredentials;
     this.apiBaseUrl = apiBaseUrl;
+    configureBrowserLaunchOptions({
+      headless: config.app.headless ?? true,
+    });
   }
 
   /**
@@ -1452,6 +1456,9 @@ export class TaskManager {
     }
 
     this.logger.info("Updating configuration and hot-reloading modules...");
+    configureBrowserLaunchOptions({
+      headless: newConfig.app.headless ?? true,
+    });
     const previousConfig = this.config;
     const previousApiBaseUrl = this.apiBaseUrl;
     const previousAuthCredentials = this.authCredentials;

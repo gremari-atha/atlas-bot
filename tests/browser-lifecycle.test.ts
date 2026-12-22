@@ -26,7 +26,7 @@ class FakeBrowser extends EventEmitter {
   }
 }
 
-test("concurrent browser requests share one Camoufox launch", async () => {
+test("concurrent browser requests share one Camoucat launch", async () => {
   let launchCalls = 0;
   const browser = new FakeBrowser();
   const manager = new BrowserProcessManager(async (_options: LaunchOptions) => {
@@ -44,20 +44,23 @@ test("concurrent browser requests share one Camoufox launch", async () => {
   assert.equal(manager.getStatus().launchCount, 1);
 });
 
-test("browser launch always remains headless even when configured otherwise", async () => {
-  let receivedOptions: LaunchOptions | undefined;
+test("browser launch defaults to headless and honors headed configuration", async () => {
+  const received: Array<LaunchOptions | undefined> = [];
   const browser = new FakeBrowser();
   const manager = new BrowserProcessManager(async (options) => {
-    receivedOptions = options;
+    received.push(options);
     return browser as unknown as Browser;
   });
 
-  await manager.getBrowser({ headless: false });
+  await manager.getBrowser();
+  assert.equal(received[0]?.headless, true);
 
-  assert.equal(receivedOptions?.headless, true);
-  assert.equal(receivedOptions?.channel, undefined);
-  assert.equal(receivedOptions?.args, undefined);
-  assert.equal(receivedOptions?.ignoreDefaultArgs, undefined);
+  await manager.close();
+  await manager.getBrowser({ headless: false });
+  assert.equal(received[1]?.headless, false);
+  assert.equal(received[1]?.channel, undefined);
+  assert.equal(received[1]?.args, undefined);
+  assert.equal(received[1]?.ignoreDefaultArgs, undefined);
 });
 
 test("browser launch preserves configured ignored arguments", async () => {

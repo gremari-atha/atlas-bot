@@ -78,29 +78,33 @@ password = "password"
   }
 });
 
-test("headless configuration is rejected because browsers are always headless", () => {
+test("headless configuration defaults to true and accepts false for local headed mode", () => {
   const directory = mkdtempSync(join(tmpdir(), "atlas-bot-config-migration-"));
   const configPath = join(directory, "config.toml");
-  writeFileSync(
-    configPath,
-    `[app]
+  const config = (headlessLine = "") => `[app]
 name = "test"
 api_url = "https://example.test"
 max_concurrent_tasks = 1
 task_timeout_ms = 1000
-headless = false
+${headlessLine}
 [api]
 api_key = "secret"
 [connector]
 enabled = false
 [logger]
 level = "error"
-`,
-  );
+`;
   try {
+    writeFileSync(configPath, config());
+    assert.equal(new ConfigLoader(configPath).load().app.headless, true);
+
+    writeFileSync(configPath, config("headless = false"));
+    assert.equal(new ConfigLoader(configPath).load().app.headless, false);
+
+    writeFileSync(configPath, config('headless = "no"'));
     assert.throws(
       () => new ConfigLoader(configPath).load(),
-      /headless.*no longer supported.*always runs with a headless browser/,
+      /\[app\.headless\] must be a boolean/,
     );
   } finally {
     rmSync(directory, { recursive: true, force: true });

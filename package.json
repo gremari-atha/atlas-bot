@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "better-sqlite3": "^12.11.1",
-    "camoufox": "0.5.9",
+    "camoucat": "^0.5.12",
     "js-toml": "^1.1.2",
     "playwright-core": "1.61.1",
     "winston": "^3.19.0",
@@ -25,5 +25,8 @@
     "@vercel/ncc": "^0.44.0",
     "tsx": "^4.22.4",
     "typescript": "^6.0.3"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true
   }
 }

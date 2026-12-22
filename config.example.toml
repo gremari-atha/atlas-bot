@@ -3,7 +3,9 @@ api_url = "https://api.volve-capital.com" # Base URL of the API (e.g. HTTP, WS w
 name = "CHANGE_THIS_TO_YOUR_DESIRED_BOT_NAME"
 max_concurrent_tasks = 3
 task_timeout_ms = 600000
-# Atlas Bot always runs Chrome headless; no display server is required.
+# headless = true runs the Camoucat browser without a window (required in Docker/production).
+# Set headless = false on a local PC to open a visible window for manual interaction (e.g. OTP).
+headless = true
 browser_recycle_interval_minutes = 60
 vacuum_enabled = true
 vacuum_time = "03:00"

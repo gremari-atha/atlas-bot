@@ -121,10 +121,9 @@ export class ConfigLoader {
       );
     }
 
-    if (section.headless !== undefined) {
-      throw new Error(
-        "[app.headless] is no longer supported; Atlas Bot always runs with a headless browser",
-      );
+    const headless = (section.headless as boolean | undefined) ?? true;
+    if (typeof headless !== "boolean") {
+      throw new Error("[app.headless] must be a boolean");
     }
 
     const circuitBreakerThreshold =
@@ -185,6 +184,7 @@ export class ConfigLoader {
       name: section.name,
       max_concurrent_tasks: section.max_concurrent_tasks,
       task_timeout_ms: section.task_timeout_ms,
+      headless,
       api_url: apiUrl,
       browser_recycle_interval_minutes: browserRecycleInterval,
       vacuum_enabled: vacuumEnabled,

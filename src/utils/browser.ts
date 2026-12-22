@@ -4,7 +4,7 @@
 
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { Camoufox, DefaultAddons } from "camoufox";
+import { Camoucat, DefaultAddons } from "camoucat";
 import type { Browser, BrowserContext, LaunchOptions } from "playwright-core";
 import { getProjectRoot } from "./path.js";
 
@@ -19,26 +19,26 @@ function mergeLaunchOptions(
   return {
     ...defaults,
     ...configured,
-    headless: true,
+    headless: configured.headless ?? defaults.headless ?? true,
   };
 }
 
-function launchCamoufox(options: LaunchOptions): Promise<Browser> {
+function launchCamoucat(options: LaunchOptions): Promise<Browser> {
   // Keep one identity per browser, on the host OS, rather than introducing
   // per-context fingerprint generation or changes to context ownership.
   const os = { linux: "linux", darwin: "macos", win32: "windows" }[
     process.platform as "linux" | "darwin" | "win32"
   ];
-  return Camoufox({
+  return Camoucat({
     ...options,
-    headless: true,
+    headless: options.headless ?? true,
     os,
     locale: "id-ID",
     config: { timezone: "Asia/Jakarta" },
     // The fixed Jakarta timezone is intentional, independent of the host IP.
     i_know_what_im_doing: true,
     humanize: false,
-    // Camoufox bundles uBlock Origin; preserve the bot's unblocked requests.
+    // Camoucat bundles uBlock Origin; preserve the bot's unblocked requests.
     exclude_addons: [DefaultAddons.UBO],
   });
 }
@@ -72,7 +72,7 @@ export class BrowserProcessManager {
   private readonly disconnectCallbacks = new Set<BrowserCallback>();
   private readonly readyCallbacks = new Set<BrowserCallback>();
 
-  constructor(private readonly launcher: BrowserLauncher = launchCamoufox) {}
+  constructor(private readonly launcher: BrowserLauncher = launchCamoucat) {}
 
   configure(options: LaunchOptions): void {
     this.launchOptions = { ...this.launchOptions, ...options };
@@ -220,7 +220,7 @@ export class BrowserProcessManager {
 const browserManager = new BrowserProcessManager();
 
 export async function launchBrowser(options?: LaunchOptions): Promise<Browser> {
-  return launchCamoufox(mergeLaunchOptions(DEFAULT_LAUNCH_OPTIONS, options));
+  return launchCamoucat(mergeLaunchOptions(DEFAULT_LAUNCH_OPTIONS, options));
 }
 
 export async function createContext(
