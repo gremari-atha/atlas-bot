@@ -418,6 +418,26 @@ export class ShopeeSubaccountModule extends BaseModule {
         resolvedBy: "dashboard",
         note: "Login ulang diminta",
       });
+      const recovered = recoverOrphanedOrders(
+        this.db,
+        this.instanceId,
+        (taskId, order) => {
+          if (this.suspended) return;
+          this.taskManager.enqueueTask({
+            id: taskId,
+            moduleInstanceId: this.instanceId,
+            type: "processOrder",
+            payload: {
+              orderId: order.orderId,
+              shopUsername: order.shopUsername,
+              shopName: order.shopName,
+            },
+          });
+        },
+      );
+      if (recovered > 0) {
+        this.logger.info(`Recovered ${recovered} orders after login_again`);
+      }
       void this.startBackgroundLogin();
     });
     return request.id;
@@ -1415,6 +1435,12 @@ export class ShopeeSubaccountModule extends BaseModule {
         );
         throw error;
       }
+      if (error instanceof LoginSuspendedError) {
+        this.logger.warn(
+          `Follow-up ${orderId}: instance disuspend; sisa pesan tetap pending`,
+        );
+        return;
+      }
       if (isBrowserDisconnectError(error)) throw error;
       if (error instanceof ShopNotRegisteredError) {
         setFollowUpStatus(
@@ -1806,6 +1832,13 @@ export class ShopeeSubaccountModule extends BaseModule {
       if (task.signal.aborted) {
         releaseOrderForRetry(this.db, this.instanceId, orderId, task.id);
         throw error;
+      }
+      if (error instanceof LoginSuspendedError) {
+        releaseOrderForRetry(this.db, this.instanceId, orderId, task.id);
+        this.logger.warn(
+          `${orderId}: instance disuspend; order dikembalikan ke antrean`,
+        );
+        return;
       }
       if (
         isBrowserDisconnectError(error) &&
