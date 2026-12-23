@@ -82,7 +82,7 @@ USER node
 
 # Fetch the package-paired browser and fingerprint data at build time, into the
 # same non-root user's cache used at runtime. No first-launch download needed.
-RUN ./node_modules/.bin/camoufox fetch
+RUN ./node_modules/.bin/camoucat fetch
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD node -e "const fs=require('fs');const path=require('path').join(require('os').tmpdir(),'atlas-bot-heartbeat');const age=Date.now()-Number(fs.readFileSync(path,'utf8'));if(!Number.isFinite(age)||age>60000)process.exit(1)"
