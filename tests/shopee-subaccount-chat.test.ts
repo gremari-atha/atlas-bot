@@ -6,6 +6,7 @@ import {
   normalizeChatRows,
   readChatRows,
   selectChatCandidates,
+  sendWebchatReplyMessage,
 } from "../src/modules/shopee-subaccount/helpers/chat.helper.js";
 import { ShopeeSubaccountModule } from "../src/modules/shopee-subaccount/ShopeeSubaccountModule.js";
 import type { ModuleConfig } from "../src/types/config.type.js";
@@ -197,6 +198,68 @@ test("readChatRows parses username, badge, preview and shop from the live virtua
     globalScope.document = previousDocument;
     globalScope.__name = previousName;
   }
+});
+
+test("sendWebchatReplyMessage presses Enter and does not wait for bubble verification", async () => {
+  const actions: string[] = [];
+  const selectors: string[] = [];
+  const input = {
+    async isVisible() {
+      return true;
+    },
+    async waitFor() {},
+    async click() {
+      actions.push("click");
+    },
+    async fill(message: string) {
+      actions.push(`fill:${message}`);
+    },
+    async press(key: string) {
+      actions.push(`press:${key}`);
+    },
+  };
+  const page = {
+    url: () => "https://seller.shopee.co.id/webchat/conversations",
+    async evaluate() {
+      return false;
+    },
+    locator(selector: string) {
+      selectors.push(selector);
+      if (selector.includes("webchat-conversation-detail-input")) {
+        return {
+          first: () => input,
+        };
+      }
+      const locator = {
+        first: () => locator,
+        last: () => locator,
+        filter: () => locator,
+        nth: () => locator,
+        async isVisible() {
+          return false;
+        },
+        async waitFor() {},
+        async count() {
+          return 0;
+        },
+        async innerText() {
+          return "";
+        },
+        async textContent() {
+          return "";
+        },
+      };
+      return locator;
+    },
+  };
+
+  await sendWebchatReplyMessage(page as never, "Halo kak");
+
+  assert.deepEqual(actions, ["click", "fill:Halo kak", "press:Enter"]);
+  assert.equal(
+    selectors.some((selector) => selector.includes("webchat-message-send")),
+    false,
+  );
 });
 
 class FakeWebchatPage {

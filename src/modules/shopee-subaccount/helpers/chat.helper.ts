@@ -7,7 +7,6 @@ import {
   getModeResponOption,
   getModeTrigger,
   getPelangganTab,
-  getWebchatLastSendBubble,
   getWebchatTextareaFallback,
   normalizeShopName,
 } from "../locators/chat.js";
@@ -438,55 +437,15 @@ export async function sendWebchatReplyMessage(
     ? textarea
     : fallback;
   await input.waitFor({ state: "visible", timeout: 15_000 });
-  const beforeLast = (
-    (await getWebchatLastSendBubble(page)
-      .innerText()
-      .catch(() => "")) ?? ""
-  )
-    .replace(/\s+/g, " ")
-    .trim();
-  const beforeCount = await page
-    .locator('[data-cy="webchat-message-send"]')
-    .count()
-    .catch(() => 0);
+  options.signal?.throwIfAborted();
+  if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
   await input.click();
   await input.fill(message);
-  if ((await input.inputValue()) !== message) {
-    throw new Error("Pesan gagal diisi ke textarea webchat");
-  }
-  let attempts = 0;
-  while (attempts < 2) {
-    attempts++;
-    options.signal?.throwIfAborted();
-    if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
-    await input.press("Enter");
-    await sleep(CHAT_SEND_CONFIRM_DELAY_MS, options.signal);
-    if ((await input.inputValue().catch(() => message)) !== "") continue;
-    const started = Date.now();
-    while (Date.now() - started < 12_000) {
-      if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
-      const last = (
-        (await getWebchatLastSendBubble(page)
-          .innerText()
-          .catch(() => "")) ?? ""
-      )
-        .replace(/\s+/g, " ")
-        .trim();
-      const sendCount = await page
-        .locator('[data-cy="webchat-message-send"]')
-        .count()
-        .catch(() => 0);
-      if (
-        last.includes(message) &&
-        (last !== beforeLast || sendCount > beforeCount)
-      ) {
-        return;
-      }
-      await sleep(350, options.signal);
-    }
-    break;
-  }
-  throw new Error("Balasan webchat gagal diverifikasi terkirim");
+  options.signal?.throwIfAborted();
+  await input.press("Enter");
+  // Auto-reply is best-effort: once Enter was pressed, treat the message as
+  // sent and rely on the 24h per-user/shop cooldown instead of bubble checks.
+  await sleep(CHAT_SEND_CONFIRM_DELAY_MS, options.signal);
 }
 
 export async function clickChatRowAndWaitReady(

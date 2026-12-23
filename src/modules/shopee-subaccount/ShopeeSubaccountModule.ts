@@ -2304,6 +2304,7 @@ export class ShopeeSubaccountModule extends BaseModule {
       "pending",
       null,
     );
+    let sentCount = 0;
     try {
       await this.waitIfPaused(options.signal);
       await clickChatRowAndWaitReady(page, username, shopName, options);
@@ -2345,6 +2346,7 @@ export class ShopeeSubaccountModule extends BaseModule {
         options.signal.throwIfAborted();
         await this.waitIfPaused(options.signal);
         await sendWebchatReplyMessage(page, message, options);
+        sentCount++;
       }
       saveChatReply(this.db, this.instanceId, username, shopName, shopUsername);
       this.logger.info(
@@ -2353,6 +2355,21 @@ export class ShopeeSubaccountModule extends BaseModule {
     } catch (error) {
       if (options.signal.aborted) throw error;
       const message = error instanceof Error ? error.message : String(error);
+      if (sentCount > 0) {
+        // At least one message already went through Enter; apply the same
+        // 24h cooldown instead of retrying and risking duplicate replies.
+        saveChatReply(
+          this.db,
+          this.instanceId,
+          username,
+          shopName,
+          shopUsername,
+        );
+        this.logger.warn(
+          `Auto reply sebagian terkirim untuk ${username} @ ${shopName} (${sentCount}/${replyMessages.length}); ditandai terkirim: ${message}`,
+        );
+        return;
+      }
       saveChatStatus(
         this.db,
         this.instanceId,
