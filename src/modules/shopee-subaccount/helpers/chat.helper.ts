@@ -14,6 +14,7 @@ import {
   getMiniChatPanel,
   getMiniChatTextarea,
 } from "../locators/order-detail.js";
+import { isLoginPageVisible } from "./login.helper.js";
 import {
   ensureOrderChatOpen,
   isCaptchaModalVisible,
@@ -192,15 +193,28 @@ export async function findRowIndex(
   );
 }
 
+async function handleLoginRedirect(
+  page: Page,
+  options: { onLoginNeeded?: () => Promise<void> },
+): Promise<boolean> {
+  if (options.onLoginNeeded && (await isLoginPageVisible(page))) {
+    await options.onLoginNeeded();
+    return true;
+  }
+  return false;
+}
+
 export async function ensureWebchatReady(
   page: Page,
   options: {
     signal?: AbortSignal;
     onCaptcha?: () => Promise<void>;
+    onLoginNeeded?: () => Promise<void>;
     allowRecoveryReload?: boolean;
   } = {},
 ): Promise<void> {
   if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+  if (await handleLoginRedirect(page, options)) return;
   const trigger = getModeTrigger(page);
   await trigger.waitFor({ state: "visible", timeout: 30_000 });
   if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
@@ -233,6 +247,7 @@ export async function ensureWebchatReady(
     const started = Date.now();
     while (Date.now() - started < 6000) {
       if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+      if (await handleLoginRedirect(page, options)) return;
       count = await getChatRows(page)
         .count()
         .catch(() => 0);
@@ -245,6 +260,7 @@ export async function ensureWebchatReady(
     await page.reload({ waitUntil: "domcontentloaded" });
     await sleep(1500, options.signal);
     if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+    if (await handleLoginRedirect(page, options)) return;
     const triggerAfterReload = getModeTrigger(page);
     await triggerAfterReload
       .waitFor({ state: "visible", timeout: 15_000 })
@@ -267,6 +283,7 @@ export async function ensureWebchatReady(
     const t0 = Date.now();
     while (Date.now() - t0 < 15_000) {
       if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+      if (await handleLoginRedirect(page, options)) return;
       count = await getChatRows(page)
         .count()
         .catch(() => 0);
@@ -284,12 +301,14 @@ export async function verifyWebchatConversation(
   options: {
     signal?: AbortSignal;
     onCaptcha?: () => Promise<void>;
+    onLoginNeeded?: () => Promise<void>;
   } = {},
 ): Promise<boolean> {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     options.signal?.throwIfAborted();
     if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+    if (await handleLoginRedirect(page, options)) return false;
     const header = await page
       .evaluate(
         ({ targetUser, targetShop }) => {
@@ -347,10 +366,14 @@ export async function sendWebchatReplyMessage(
   options: {
     signal?: AbortSignal;
     onCaptcha?: () => Promise<void>;
+    onLoginNeeded?: () => Promise<void>;
   } = {},
 ): Promise<void> {
   options.signal?.throwIfAborted();
   if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+  if (await handleLoginRedirect(page, options)) {
+    throw new Error("Sesi login berubah saat mengirim balasan webchat");
+  }
   const textarea = page
     .locator(
       '[data-cy="webchat-conversation-detail-input"] textarea[placeholder="Tulis pesan"]',
@@ -419,8 +442,12 @@ export async function clickChatRowAndWaitReady(
   options: {
     signal?: AbortSignal;
     onCaptcha?: () => Promise<void>;
+    onLoginNeeded?: () => Promise<void>;
   } = {},
 ): Promise<{ textarea: Locator; sessionChatPage: boolean }> {
+  if (await handleLoginRedirect(page, options)) {
+    throw new Error("Sesi login berubah; scan ulang chat");
+  }
   const index = await findRowIndex(page, username, shopName);
   if (index < 0) {
     throw new Error(`Baris chat ${username} @ ${shopName} tidak ditemukan`);
@@ -441,6 +468,9 @@ export async function clickChatRowAndWaitReady(
   while (Date.now() - started < 15_000) {
     options.signal?.throwIfAborted();
     if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+    if (await handleLoginRedirect(page, options)) {
+      throw new Error("Sesi login berubah setelah klik baris chat");
+    }
     const textarea = page
       .locator(
         '[data-cy="webchat-conversation-detail-input"] textarea[placeholder="Tulis pesan"]',

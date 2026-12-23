@@ -36,6 +36,7 @@ import {
   getProductQty,
   getTotalPriceCard,
 } from "../locators/order-detail.js";
+import { isLoginPageVisible } from "./login.helper.js";
 import { isCurrentShop, readAccountSubaccountName } from "./shop.helper.js";
 
 export async function extractOrderIds(
@@ -276,19 +277,33 @@ export async function isCaptchaModalVisible(page: Page): Promise<boolean> {
 export interface OrderChatOptions {
   signal?: AbortSignal;
   onCaptcha?: () => Promise<void>;
+  onLoginNeeded?: () => Promise<void>;
   timeoutMs?: number;
 }
 
 async function maybeHandleCaptcha(
   page: Page,
   options: OrderChatOptions,
-): Promise<void> {
+): Promise<boolean> {
   if (
     options.onCaptcha &&
     ((await isCaptchaModalVisible(page)) || isVerifyCaptchaUrl(page.url()))
   ) {
     await options.onCaptcha();
+    return true;
   }
+  return false;
+}
+
+async function maybeHandleLogin(
+  page: Page,
+  options: OrderChatOptions,
+): Promise<boolean> {
+  if (options.onLoginNeeded && (await isLoginPageVisible(page))) {
+    await options.onLoginNeeded();
+    return true;
+  }
+  return false;
 }
 
 export async function ensureMiniChatModeRespon(
@@ -327,7 +342,19 @@ export async function ensureOrderChatOpen(
 
   while (Date.now() - started < timeoutMs) {
     options.signal?.throwIfAborted();
-    await maybeHandleCaptcha(page, options);
+    const urlBefore = page.url();
+    const captchaHandled = await maybeHandleCaptcha(page, options);
+    const loginHandled = captchaHandled
+      ? false
+      : await maybeHandleLogin(page, options);
+    if (captchaHandled || loginHandled) {
+      if (loginHandled || page.url() !== urlBefore) {
+        clickedFirst = false;
+        switchedMode = false;
+        clickedSecond = false;
+      }
+      continue;
+    }
     const textarea = getMiniChatTextarea(page);
     if (await textarea.isVisible().catch(() => false)) {
       const sidebarText = (
@@ -350,7 +377,11 @@ export async function ensureOrderChatOpen(
       await chatButton.click({ timeout: 10_000 });
       clickedFirst = true;
       await sleep(1500, options.signal);
-      await maybeHandleCaptcha(page, options);
+      if (await maybeHandleCaptcha(page, options)) {
+        clickedFirst = false;
+        switchedMode = false;
+        clickedSecond = false;
+      }
       continue;
     }
     const trigger = getMiniChatTrigger(page);
@@ -359,22 +390,33 @@ export async function ensureOrderChatOpen(
         await ensureMiniChatModeRespon(page, options);
         switchedMode = true;
         await sleep(800, options.signal);
-        await maybeHandleCaptcha(page, options);
+        if (await maybeHandleCaptcha(page, options)) {
+          clickedFirst = false;
+          switchedMode = false;
+          clickedSecond = false;
+        }
         continue;
       }
       if (!clickedSecond) {
         await chatButton.click({ timeout: 10_000 }).catch(() => {});
         clickedSecond = true;
         await sleep(1200, options.signal);
-        await maybeHandleCaptcha(page, options);
+        if (await maybeHandleCaptcha(page, options)) {
+          clickedFirst = false;
+          switchedMode = false;
+          clickedSecond = false;
+        }
         continue;
       }
     }
     await sleep(400, options.signal);
   }
-  // Final guard: if captcha blocked the whole timeout, surface it.
+  // Final guard: if captcha/login blocked the whole timeout, surface it.
   if (await isCaptchaModalVisible(page)) {
     if (options.onCaptcha) await options.onCaptcha();
+  }
+  if (options.onLoginNeeded && (await isLoginPageVisible(page))) {
+    await options.onLoginNeeded();
   }
   throw new Error(
     `Percakapan mini-chat untuk pembeli ${buyerUsername} tidak terbuka`,
@@ -387,7 +429,14 @@ export async function sendMiniChatMessage(
   options: OrderChatOptions = {},
 ): Promise<void> {
   options.signal?.throwIfAborted();
-  await maybeHandleCaptcha(page, options);
+  if (await maybeHandleCaptcha(page, options)) {
+    throw new Error("Captcha muncul saat mengirim chat; ulangi dari buka chat");
+  }
+  if (await maybeHandleLogin(page, options)) {
+    throw new Error(
+      "Sesi login berubah saat mengirim chat; ulangi dari buka chat",
+    );
+  }
   const textarea = getMiniChatTextarea(page);
   await textarea.waitFor({ state: "visible", timeout: 10_000 });
   const readSidebarText = async () =>

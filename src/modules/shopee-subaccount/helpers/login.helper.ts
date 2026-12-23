@@ -8,6 +8,7 @@ import {
 } from "../errors.js";
 import {
   classifyLoginOutcome,
+  classifyLoginUrl,
   getAccountInfo,
   getCaptchaModal,
   getLoginAlert,
@@ -19,6 +20,7 @@ import {
   getSubaccountLoginInput,
   getSubaccountPasswordInput,
   isAccountInfoMatching,
+  isInvalidCredentialMessage,
   isVerifyCaptchaUrl,
   type LoginOutcome,
   type LoginOutcomeSnapshot,
@@ -70,6 +72,34 @@ export async function readLoginOutcomeSnapshot(
     alertText,
     captchaModalVisible,
   };
+}
+
+/**
+ * True when the current page is a Seller Center login/OTP page or otherwise
+ * shows login-required indicators (session expired / redirected to login).
+ */
+export async function isLoginPageVisible(page: Page): Promise<boolean> {
+  const snapshot = await readLoginOutcomeSnapshot(page);
+  if (snapshot.accountInfoVisible) return false;
+  if (snapshot.otpInputVisible) return true;
+  if (snapshot.alertText && isInvalidCredentialMessage(snapshot.alertText)) {
+    return true;
+  }
+  if (classifyLoginUrl(snapshot.url)) return true;
+  const checks = await Promise.all(
+    [
+      getSubaccountLoginInput(page),
+      getLoginSubmitButton(page),
+      getOtpInput(page),
+      getLoginSubaccountButton(page),
+    ].map((locator) =>
+      locator
+        .first()
+        .isVisible()
+        .catch(() => false),
+    ),
+  );
+  return checks.some(Boolean);
 }
 
 export async function waitForLoginOutcome(

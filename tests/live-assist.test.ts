@@ -39,6 +39,9 @@ function fakePage(
       if (source.includes("innerWidth")) {
         return { width: 1366, height: 768, dpr: 1 };
       }
+      if (source.includes("sfu-captcha-modal")) {
+        return options.captchaVisible === true;
+      }
       return false;
     },
     screenshot: async ({ quality = 58 }: { quality?: number } = {}) => {
@@ -128,7 +131,9 @@ const flush = async (ms = 50) =>
 
 test("Live Assist creates live_assist request, pauses instance, streams adaptive frames, relays input and resolves manually", async () => {
   const harness = createController();
-  const { page, mouseEvents, keyboardEvents } = fakePage();
+  const { page, mouseEvents, keyboardEvents } = fakePage({
+    captchaVisible: true,
+  });
   const signal = new AbortController().signal;
   const run = harness.controller.run(
     page,
@@ -241,7 +246,10 @@ test("Live Assist creates live_assist request, pauses instance, streams adaptive
 
 test("Live Assist guard drops oversized frames at minimum quality and emits warning state", async () => {
   const harness = createController({ live_assist_max_frame_kb: 20 });
-  const { page } = fakePage({ screenshotBytes: () => 90 * 1024 });
+  const { page } = fakePage({
+    screenshotBytes: () => 90 * 1024,
+    captchaVisible: true,
+  });
   const run = harness.controller.run(
     page,
     { pageLabel: "auto-reply" },
@@ -276,7 +284,7 @@ test("Live Assist cancels on timeout and auto-resolves when captcha disappears",
     live_assist_timeout_seconds: 0.25,
   });
   const timeoutRun = timeoutHarness.controller.run(
-    fakePage().page,
+    fakePage({ captchaVisible: true }).page,
     { pageLabel: "login" },
     "page",
     new AbortController().signal,

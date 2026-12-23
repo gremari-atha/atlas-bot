@@ -13,6 +13,8 @@ import {
   getShopRowByUsername,
   getShopRows,
 } from "../locators/shop.js";
+import { selectLanguage } from "./language-selector.helper.js";
+import { isLoginPageVisible } from "./login.helper.js";
 
 export interface ParsedShop {
   shopUsername: string;
@@ -112,6 +114,27 @@ export async function isCurrentShop(
   return isAccountInfoMatching(info.fullText, shopUsername);
 }
 
+async function isCaptchaModalOpen(page: Page): Promise<boolean> {
+  return page
+    .evaluate(() => {
+      const doc = (globalThis as any).document;
+      if (!doc) return false;
+      const modal = doc.querySelector("#sfu-captcha-modal");
+      if (
+        modal &&
+        (modal.offsetHeight > 0 || modal.classList?.contains("open"))
+      ) {
+        return true;
+      }
+      const frame = doc.querySelector(
+        'iframe[name="sfu-captcha-modal-iframe"]',
+      );
+      if (frame && frame.offsetHeight > 0) return true;
+      return false;
+    })
+    .catch(() => false);
+}
+
 export async function waitForAccountInfoMatches(
   page: Page,
   shopUsername: string,
@@ -125,17 +148,21 @@ export async function waitForAccountInfoMatches(
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     options.signal?.throwIfAborted();
-    if (isVerifyCaptchaUrl(page.url())) {
-      if (options.onCaptcha) await options.onCaptcha();
-      else await page.goto(PORTAL_SHOP_URL, { waitUntil: "domcontentloaded" });
+    await selectLanguage(page).catch(() => {});
+    if (isVerifyCaptchaUrl(page.url()) || (await isCaptchaModalOpen(page))) {
+      if (options.onCaptcha) {
+        await options.onCaptcha();
+      } else {
+        await page.goto(PORTAL_SHOP_URL, { waitUntil: "domcontentloaded" });
+      }
       continue;
     }
     if (await isCurrentShop(page, shopUsername)) return true;
-    const loginVisible = await getSubaccountLoginInput(page)
-      .isVisible()
-      .catch(() => false);
-    if (loginVisible && options.onLoginNeeded) {
-      await options.onLoginNeeded();
+    if (await isLoginPageVisible(page)) {
+      if (options.onLoginNeeded) {
+        await options.onLoginNeeded();
+        return false;
+      }
     }
     await sleep(400);
   }

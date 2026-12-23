@@ -69,6 +69,10 @@ class FakeNavigationPage {
     return this.currentUrl;
   }
 
+  frames() {
+    return [];
+  }
+
   async evaluate(fn: (...args: any[]) => any) {
     const source = String(fn);
     if (source.includes("sfu-captcha-modal")) return false;
@@ -178,6 +182,21 @@ class TestNavigationModule extends ShopeeSubaccountModule {
     (this as any).fakePage = page;
     await this.navigateWithLogin(page, url, phaseLabel, signal);
   }
+
+  async guard(
+    page: never,
+    phaseLabel: string,
+    destinationUrl: string,
+    signal: AbortSignal,
+  ) {
+    (this as any).fakePage = page;
+    return this.guardPageAfterNavigation(
+      page,
+      phaseLabel,
+      destinationUrl,
+      signal,
+    );
+  }
 }
 
 function createModule() {
@@ -259,6 +278,35 @@ test("navigateWithLogin detects a delayed /portal/shop redirect to login and ret
       2,
     );
     assert.equal(page.currentUrl, "https://seller.shopee.co.id/portal/shop");
+  } finally {
+    db.close();
+  }
+});
+
+test("guardPageAfterNavigation re-logins when a page redirects to login (logged out), then returns to destination", async () => {
+  const { db, module } = createModule();
+  try {
+    await module.setupSchema();
+    const page = new FakeNavigationPage({
+      loginFormVisible: true,
+      loggedIn: false,
+      dialogVisible: true,
+    });
+    page.currentUrl = page.loginUrl;
+    const signal = new AbortController().signal;
+    const handled = await module.guard(
+      page as never,
+      "order-discovery:bluepinkstore:order-list",
+      "https://seller.shopee.co.id/portal/sale/order?type=toship",
+      signal,
+    );
+    assert.equal(handled, true);
+    assert.equal(module.loginCalls, 1);
+    assert.equal(page.languageClicks, 1);
+    assert.equal(
+      page.currentUrl,
+      "https://seller.shopee.co.id/portal/sale/order?type=toship",
+    );
   } finally {
     db.close();
   }
