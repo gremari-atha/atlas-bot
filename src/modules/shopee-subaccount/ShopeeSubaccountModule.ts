@@ -92,6 +92,7 @@ import {
   updateOrderStatus,
   upsertDiscoveredOrder,
 } from "./helpers/db.helper.js";
+import { selectLanguage } from "./helpers/language-selector.helper.js";
 import {
   detectCaptcha,
   type LiveAssistContext,
@@ -131,10 +132,13 @@ import {
   clickShopDetail,
   readPortalShops,
   waitForAccountInfoMatches,
-  waitForShopTable,
 } from "./helpers/shop.helper.js";
 import {
+  classifyLoginUrl,
   evaluateOtpAttempt,
+  getLoginSubaccountButton,
+  getLoginSubmitButton,
+  getOtpInput,
   getOtpResendButton,
   getSubaccountLoginInput,
   isInvalidCredentialMessage,
@@ -142,6 +146,7 @@ import {
   parseOtpResendSeconds,
   shouldResolveManualLogin,
 } from "./locators/login.js";
+import { getShopRows } from "./locators/shop.js";
 import type {
   AccountUser,
   FailedAccountUser,
@@ -575,6 +580,7 @@ export class ShopeeSubaccountModule extends BaseModule {
   ): Promise<void> {
     await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("domcontentloaded").catch(() => {});
+    await selectLanguage(page).catch(() => {});
     const initial = await readLoginOutcomeSnapshot(page);
     const initialOutcome = classifyLoginOutcome(initial);
     if (initialOutcome === "success") {
@@ -966,12 +972,77 @@ export class ShopeeSubaccountModule extends BaseModule {
     if (snapshot.alertText && isInvalidCredentialMessage(snapshot.alertText)) {
       return true;
     }
-    return (
-      snapshot.url.includes("/seller/login") ||
-      snapshot.url.includes("accounts.shopee.co.id") ||
-      snapshot.url.includes("/signin/oauth") ||
-      snapshot.url.includes("account.seller.shopee.com")
+    return classifyLoginUrl(snapshot.url);
+  }
+
+  private async isLoginFormVisible(page: Page): Promise<boolean> {
+    const checks = await Promise.all(
+      [
+        getSubaccountLoginInput(page),
+        getLoginSubmitButton(page),
+        getOtpInput(page),
+        getLoginSubaccountButton(page),
+      ].map((locator) => locator.isVisible().catch(() => false)),
     );
+    return checks.some(Boolean);
+  }
+
+  private async hasShopeeAppContent(page: Page): Promise<boolean> {
+    return page
+      .evaluate(() => {
+        const doc = (globalThis as any).document;
+        if (!doc) return false;
+        return Boolean(
+          doc.querySelector(
+            "table tbody tr, .account-info, .shopee-react-checkbox-group, .shopee-react-select .trigger",
+          ),
+        );
+      })
+      .catch(() => false);
+  }
+
+  /**
+   * Open the Seller Center root first so language selection and expired
+   * sessions are handled before any /portal/shop navigation.
+   */
+  protected async ensureLoggedInBeforePortal(
+    page: Page,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
+    await page.waitForLoadState("domcontentloaded").catch(() => {});
+    const started = Date.now();
+    while (Date.now() - started < 20_000) {
+      signal.throwIfAborted();
+      await selectLanguage(page).catch(() => {});
+      const snapshot = await readLoginOutcomeSnapshot(page);
+      if (snapshot.accountInfoVisible) return;
+      if (snapshot.captchaModalVisible || isVerifyCaptchaUrl(page.url())) {
+        await this.handleCaptchaDuringPhase(
+          page,
+          "login:session-check",
+          SELLER_HOME_URL,
+          signal,
+        );
+        continue;
+      }
+      if (
+        this.needsLoginSnapshot(snapshot) ||
+        (await this.isLoginFormVisible(page))
+      ) {
+        this.logger.info(
+          "Sesi Shopee belum login; menjalankan alur login sub akun",
+        );
+        await this.ensureAuthenticated(signal);
+        // Login runs in another tab of the same context; reload this page so
+        // shared session cookies take effect.
+        await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
+        await page.waitForLoadState("domcontentloaded").catch(() => {});
+        continue;
+      }
+      if (await this.hasShopeeAppContent(page)) return;
+      await sleep(350, signal);
+    }
   }
 
   protected async navigateWithLogin(
@@ -983,27 +1054,72 @@ export class ShopeeSubaccountModule extends BaseModule {
     signal.throwIfAborted();
     await page.goto(url, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("domcontentloaded").catch(() => {});
-    let snapshot = await readLoginOutcomeSnapshot(page);
-    let loginInputVisible = await getSubaccountLoginInput(page)
-      .isVisible()
-      .catch(() => false);
-    if (this.needsLoginSnapshot(snapshot) || loginInputVisible) {
-      await this.ensureAuthenticated(signal);
-      await page.goto(url, { waitUntil: "domcontentloaded" });
-      await page.waitForLoadState("domcontentloaded").catch(() => {});
-      snapshot = await readLoginOutcomeSnapshot(page);
-      loginInputVisible = await getSubaccountLoginInput(page)
-        .isVisible()
-        .catch(() => false);
-      if (loginInputVisible) {
-        // Single-flight login already succeeded; retry once more.
-        await page.goto(url, { waitUntil: "domcontentloaded" });
-        snapshot = await readLoginOutcomeSnapshot(page);
+    const started = Date.now();
+    while (Date.now() - started < 5000) {
+      signal.throwIfAborted();
+      await selectLanguage(page).catch(() => {});
+      const snapshot = await readLoginOutcomeSnapshot(page);
+      if (snapshot.captchaModalVisible || isVerifyCaptchaUrl(page.url())) {
+        await this.handleCaptchaDuringPhase(page, phaseLabel, url, signal);
+        continue;
       }
+      if (
+        this.needsLoginSnapshot(snapshot) ||
+        (await this.isLoginFormVisible(page))
+      ) {
+        await this.ensureAuthenticated(signal);
+        await page.goto(url, { waitUntil: "domcontentloaded" });
+        await page.waitForLoadState("domcontentloaded").catch(() => {});
+        await selectLanguage(page).catch(() => {});
+        const afterLogin = await readLoginOutcomeSnapshot(page);
+        if (afterLogin.captchaModalVisible || isVerifyCaptchaUrl(page.url())) {
+          await this.handleCaptchaDuringPhase(page, phaseLabel, url, signal);
+        }
+        return;
+      }
+      if (snapshot.accountInfoVisible) return;
+      if (await this.hasShopeeAppContent(page)) return;
+      await sleep(300, signal);
     }
-    if (snapshot.captchaModalVisible || isVerifyCaptchaUrl(page.url())) {
-      await this.handleCaptchaDuringPhase(page, phaseLabel, url, signal);
+  }
+
+  private async ensurePortalTable(
+    page: Page,
+    phaseLabel: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const started = Date.now();
+    while (Date.now() - started < 30_000) {
+      signal.throwIfAborted();
+      await selectLanguage(page).catch(() => {});
+      const snapshot = await readLoginOutcomeSnapshot(page);
+      if (snapshot.captchaModalVisible || isVerifyCaptchaUrl(page.url())) {
+        await this.handleCaptchaDuringPhase(
+          page,
+          phaseLabel,
+          PORTAL_SHOP_URL,
+          signal,
+        );
+        continue;
+      }
+      if (
+        this.needsLoginSnapshot(snapshot) ||
+        (await this.isLoginFormVisible(page))
+      ) {
+        this.logger.info(
+          "Halaman /portal/shop meminta login; menjalankan alur login sub akun",
+        );
+        await this.ensureAuthenticated(signal);
+        await this.navigateWithLogin(page, PORTAL_SHOP_URL, phaseLabel, signal);
+        continue;
+      }
+      const rows = await getShopRows(page)
+        .count()
+        .catch(() => 0);
+      if (rows > 0) return true;
+      await sleep(350, signal);
     }
+    return false;
   }
 
   protected async runOrderDiscovery(signal: AbortSignal): Promise<void> {
@@ -1016,33 +1132,25 @@ export class ShopeeSubaccountModule extends BaseModule {
     }
     const page = this.orderPage;
 
+    await this.ensureLoggedInBeforePortal(page, signal);
     await this.navigateWithLogin(
       page,
       PORTAL_SHOP_URL,
       "order-discovery:portal",
       signal,
     );
-    let tableReady = await waitForShopTable(page, 30_000);
-    if (!tableReady) {
-      if (
-        isVerifyCaptchaUrl(page.url()) ||
-        (await readLoginOutcomeSnapshot(page)).captchaModalVisible
-      ) {
-        await this.handleCaptchaDuringPhase(
-          page,
-          "order-discovery:portal",
-          PORTAL_SHOP_URL,
-          signal,
-        );
-        tableReady = await waitForShopTable(page, 15_000);
-      }
-    }
+    const tableReady = await this.ensurePortalTable(
+      page,
+      "order-discovery:portal",
+      signal,
+    );
     if (!tableReady) {
       this.logger.warn(
         "Tabel toko /portal/shop tidak ditemukan; siklus dilewati",
       );
       return;
     }
+    await selectLanguage(page).catch(() => {});
 
     const parsedShops = await readPortalShops(page);
     const sync = syncShops(this.db, this.instanceId, parsedShops);
@@ -1101,7 +1209,11 @@ export class ShopeeSubaccountModule extends BaseModule {
           "order-discovery:portal",
           signal,
         );
-        const tableReady = await waitForShopTable(page, 30_000);
+        const tableReady = await this.ensurePortalTable(
+          page,
+          "order-discovery:portal",
+          signal,
+        );
         if (!tableReady) {
           throw new Error("Tabel toko /portal/shop tidak siap");
         }
