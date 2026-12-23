@@ -29,6 +29,7 @@ export class Logger {
   private botName: string;
   private eventBus: EventBus | null = null;
   private children = new Set<Logger>();
+  private childById = new Map<string, Logger>();
   private closePromise: Promise<void> | null = null;
 
   constructor(
@@ -108,6 +109,11 @@ export class Logger {
    * Create child logger for module instance
    */
   child(instanceId: string): Logger {
+    const existing = this.childById.get(instanceId);
+    if (existing) {
+      existing.winston.level = this.winston.level;
+      return existing;
+    }
     const childLogger = new Logger(
       { level: this.winston.level as LogLevel },
       this.authCredentials,
@@ -119,6 +125,7 @@ export class Logger {
       childLogger.setEventBus(this.eventBus);
     }
     this.children.add(childLogger);
+    this.childById.set(instanceId, childLogger);
     return childLogger;
   }
 
@@ -232,6 +239,7 @@ export class Logger {
         }),
       ]);
       this.children.clear();
+      this.childById?.clear();
       const errors = results
         .filter((result) => result.status === "rejected")
         .map((result) => result.reason);

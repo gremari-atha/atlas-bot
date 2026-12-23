@@ -5,11 +5,15 @@ export const getModeTrigger = (page: Page) =>
 
 export const getModeResponOption = (page: Page) =>
   page
-    .locator(".shopee-react-select-option:visible", { hasText: "Mode Respon" })
+    .locator(".shopee-react-select-option")
+    .filter({ hasText: "Mode Respon" })
     .first();
 
 export const getPelangganTab = (page: Page) =>
   page.getByText("Pelanggan", { exact: true }).first();
+
+export const getAgentTab = (page: Page) =>
+  page.getByText("Agent", { exact: true }).first();
 
 export const getChatRows = (page: Page) =>
   page.locator('.shopee-react-checkbox-group [role="rowgroup"] > div');

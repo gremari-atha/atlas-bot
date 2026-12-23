@@ -92,7 +92,11 @@ import {
   updateOrderStatus,
   upsertDiscoveredOrder,
 } from "./helpers/db.helper.js";
-import { selectLanguage } from "./helpers/language-selector.helper.js";
+import {
+  LANGUAGE_MODAL_WAIT_MS,
+  selectLanguage,
+  waitAndSelectLanguage,
+} from "./helpers/language-selector.helper.js";
 import {
   detectCaptcha,
   type LiveAssistContext,
@@ -164,6 +168,7 @@ export class ShopeeSubaccountModule extends BaseModule {
   private chatPage: Page | null = null;
   private chatCriticalBusy = false;
   private shopSwitchLease = false;
+  private chatWaitingForLease = false;
   private readonly liveAssistController: LiveAssistController;
 
   constructor(
@@ -317,12 +322,15 @@ export class ShopeeSubaccountModule extends BaseModule {
     if (this.activeOtpRequestId) {
       const id = this.activeOtpRequestId;
       this.activeOtpRequestId = null;
-      this.attention.updateDetached(id, {
-        status: "cancelled",
-        resolvedBy: "bot",
+      const patch = {
+        status: "cancelled" as const,
+        resolvedBy: "bot" as const,
         resolvedNote: "Module stopped",
-      });
-      this.attention.offHandlers(id);
+      };
+      if (!this.attention.update(id, patch)) {
+        this.attention.updateDetached(id, patch);
+      }
+      this.attention.remove(id);
     }
     await this.cleanup();
     this.orderPage = null;
@@ -517,15 +525,50 @@ export class ShopeeSubaccountModule extends BaseModule {
     return createShopeeSubaccountPage(context);
   }
 
+  /**
+   * Login selalu dijalankan di tab pemrosesan (orderPage). Tab ini dipakai
+   * ulang dan tidak ditutup setelah login; tab chat/task tidak pernah menjadi
+   * pemilik alur login.
+   */
+  private async acquireLoginPage(context: BrowserContext): Promise<Page> {
+    if (this.orderPage && !this.orderPage.isClosed()) return this.orderPage;
+    const page = await this.createLoginPage(context);
+    this.orderPage = page;
+    return page;
+  }
+
+  private async safeGoto(
+    page: Page,
+    url: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      signal?.throwIfAborted();
+      try {
+        await page.goto(url, { waitUntil: "domcontentloaded" });
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const navigationAborted =
+          /NS_BINDING_ABORTED|interrupted by another navigation/i.test(message);
+        if (navigationAborted && attempt < 2) {
+          await sleep(400, signal);
+          continue;
+        }
+        if (navigationAborted) return;
+        throw error;
+      }
+    }
+  }
+
   private async runLoginWithRetries(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       if (this.isSuspended()) {
         throw new LoginSuspendedError("Instance sedang disuspend");
       }
       const context = await this.getOrCreateContext("shopee");
-      let page: Page | null = null;
+      const page = await this.acquireLoginPage(context);
       try {
-        page = await this.createLoginPage(context);
         await this.performLoginAttempt(page, signal);
         await this.saveSession("shopee");
         resetFailureCount(this.db, this.instanceId);
@@ -556,10 +599,6 @@ export class ShopeeSubaccountModule extends BaseModule {
           continue;
         }
         throw error;
-      } finally {
-        if (page && !page.isClosed()) {
-          await page.close().catch(() => {});
-        }
       }
     }
     throw new TaskAbortedError("Aborted");
@@ -573,8 +612,13 @@ export class ShopeeSubaccountModule extends BaseModule {
     page: Page,
     signal: AbortSignal,
   ): Promise<void> {
-    await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
+    await this.safeGoto(page, SELLER_HOME_URL, signal);
     await page.waitForLoadState("domcontentloaded").catch(() => {});
+    // Dialog bahasa bisa muncul beberapa detik setelah DOMContentLoaded;
+    // tunggu dan pilih Bahasa Indonesia sebelum membaca state atau klik login.
+    await waitAndSelectLanguage(page, LANGUAGE_MODAL_WAIT_MS).catch(
+      () => false,
+    );
     await selectLanguage(page).catch(() => {});
     const initial = await readLoginOutcomeSnapshot(page);
     const initialOutcome = classifyLoginOutcome(initial);
@@ -940,8 +984,14 @@ export class ShopeeSubaccountModule extends BaseModule {
       }
     } finally {
       if (!settled) {
-        cleanup();
+        settled = true;
+        this.attention.update(request.id, {
+          status: "cancelled",
+          resolvedBy: "bot",
+          resolvedNote: "Login flow stopped",
+        });
       }
+      cleanup();
     }
   }
 
@@ -953,6 +1003,19 @@ export class ShopeeSubaccountModule extends BaseModule {
     while (this.chatCriticalBusy) {
       signal.throwIfAborted();
       await sleep(100, signal);
+    }
+  }
+
+  private async waitForShopSwitchLease(signal: AbortSignal): Promise<void> {
+    if (!this.shopSwitchLease) return;
+    this.chatWaitingForLease = true;
+    try {
+      while (this.shopSwitchLease) {
+        signal.throwIfAborted();
+        await sleep(100, signal);
+      }
+    } finally {
+      this.chatWaitingForLease = false;
     }
   }
 
@@ -970,10 +1033,18 @@ export class ShopeeSubaccountModule extends BaseModule {
       .catch(() => false);
   }
 
+  private async isPageAuthenticated(page: Page | null): Promise<boolean> {
+    if (!page || page.isClosed()) return false;
+    const snapshot = await readLoginOutcomeSnapshot(page).catch(() => null);
+    if (snapshot?.accountInfoVisible) return true;
+    return this.hasShopeeAppContent(page).catch(() => false);
+  }
+
   /**
    * Check language dialog, login/logout redirect, and captcha redirect/modal
-   * on the current page. If a login page is detected, login is performed and
-   * the page is navigated back to destinationUrl.
+   * on the current page. If a login page is detected, login is performed on
+   * the processing tab (orderPage) and the page is navigated back to
+   * destinationUrl. Non-processing tabs never start their own login flow.
    */
   protected async guardPageAfterNavigation(
     page: Page,
@@ -996,8 +1067,19 @@ export class ShopeeSubaccountModule extends BaseModule {
       this.logger.info(
         `Sesi Shopee ter-logout pada fase ${phaseLabel}; menjalankan login sub akun`,
       );
-      await this.ensureAuthenticated(signal);
-      await page.goto(destinationUrl, { waitUntil: "domcontentloaded" });
+      if (page === this.orderPage) {
+        await this.ensureAuthenticated(signal);
+      } else if (this.loginPromise) {
+        await this.raceWithAbort(this.loginPromise, signal);
+      } else if (!(await this.isPageAuthenticated(this.orderPage))) {
+        // Only the processing tab owns login; a chat/task tab waiting on a
+        // stale login page must not trigger a second OTP request.
+        await this.ensureAuthenticated(signal);
+      }
+      // If this tab showed the language dialog while waiting for login, choose
+      // Bahasa Indonesia before navigating away from the login page.
+      await waitAndSelectLanguage(page, 1_000).catch(() => false);
+      await this.safeGoto(page, destinationUrl, signal);
       await page.waitForLoadState("domcontentloaded").catch(() => {});
       await selectLanguage(page).catch(() => {});
       if ((await detectCaptcha(page)).detected) {
@@ -1021,7 +1103,7 @@ export class ShopeeSubaccountModule extends BaseModule {
     page: Page,
     signal: AbortSignal,
   ): Promise<void> {
-    await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
+    await this.safeGoto(page, SELLER_HOME_URL, signal);
     await page.waitForLoadState("domcontentloaded").catch(() => {});
     const started = Date.now();
     while (Date.now() - started < 20_000) {
@@ -1050,7 +1132,7 @@ export class ShopeeSubaccountModule extends BaseModule {
     signal: AbortSignal,
   ): Promise<void> {
     signal.throwIfAborted();
-    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await this.safeGoto(page, url, signal);
     await page.waitForLoadState("domcontentloaded").catch(() => {});
     const started = Date.now();
     while (Date.now() - started < 5000) {
@@ -1157,6 +1239,11 @@ export class ShopeeSubaccountModule extends BaseModule {
         );
       } finally {
         this.shopSwitchLease = false;
+      }
+      // Give a waiting chat cycle a chance to claim its critical section
+      // before this loop starts the next shop visit.
+      if (this.chatWaitingForLease) {
+        await sleep(150, signal);
       }
     }
   }
@@ -2024,6 +2111,32 @@ export class ShopeeSubaccountModule extends BaseModule {
     }
   }
 
+  private async preflightChatAuth(signal: AbortSignal): Promise<void> {
+    const started = Date.now();
+    while (
+      (!this.orderPage || this.orderPage.isClosed()) &&
+      Date.now() - started < 5_000
+    ) {
+      signal.throwIfAborted();
+      if (this.loginPromise) break;
+      await sleep(100, signal);
+    }
+    if (this.loginPromise) {
+      await this.raceWithAbort(this.loginPromise, signal);
+    }
+    if (
+      this.orderPage &&
+      !this.orderPage.isClosed() &&
+      !this.loginPromise &&
+      (await isLoginPageVisible(this.orderPage).catch(() => false))
+    ) {
+      this.logger.info(
+        "Sesi Shopee ter-logout terdeteksi saat cek chat; login dijalankan di tab pemrosesan",
+      );
+      await this.ensureAuthenticated(signal);
+    }
+  }
+
   protected async checkAndReplyChats(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     if (this.isSuspended()) return;
@@ -2038,10 +2151,11 @@ export class ShopeeSubaccountModule extends BaseModule {
     const replyMessages = this.moduleConfig.reply_messages ?? [];
     if (!replyMessages.length) return;
 
-    while (this.shopSwitchLease) {
-      signal.throwIfAborted();
-      await sleep(100, signal);
-    }
+    // Login hanya di tab pemrosesan; tab chat menunggu bila sesi sedang
+    // dipulihkan dan tidak pernah menjalankan login sendiri.
+    await this.preflightChatAuth(signal);
+
+    await this.waitForShopSwitchLease(signal);
     await this.waitIfPaused(signal);
     this.chatCriticalBusy = true;
     try {

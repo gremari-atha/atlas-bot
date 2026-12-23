@@ -96,9 +96,22 @@ export interface LiveAssistDeps {
 
 const JPEG_QUALITY_STEPS = [45, 35, 30];
 
+function isMouseMoveInput(input: InputEventData): boolean {
+  return (
+    input.type === "mouseMove" ||
+    input.type === "hover" ||
+    input.type === "pointerMove"
+  );
+}
+
+function isTypeInput(input: InputEventData): boolean {
+  return input.type === "type" || input.type === "text";
+}
+
 export class LiveAssistController {
   private activeRun: Promise<LiveAssistOutcome> | null = null;
   private activeRequestId: string | null = null;
+  private cancelActive: (() => void) | null = null;
   private readonly listeners: Array<{
     event: string;
     handler: (data: unknown) => void;
@@ -138,6 +151,8 @@ export class LiveAssistController {
   }
 
   dispose(): void {
+    this.cancelActive?.();
+    this.cancelActive = null;
     this.deps.eventBus.off("socket:status", this.socketStatusHandler);
     this.removeListeners();
   }
@@ -314,6 +329,7 @@ export class LiveAssistController {
           const serializedBytes = Buffer.byteLength(
             JSON.stringify({ event: "live-assist:frame", data: payload }),
           );
+          if (finished || !viewerActive || !this.connected) break;
           if (serializedBytes <= effectiveMaxBytes) {
             this.deps.eventBus.emit("socket:send", {
               event: "live-assist:frame",
@@ -393,7 +409,6 @@ export class LiveAssistController {
               }`,
             );
           }
-          await sleep(16);
         }
       } finally {
         processingInput = false;
@@ -402,6 +417,8 @@ export class LiveAssistController {
     };
 
     const cleanup = () => {
+      viewerActive = false;
+      pendingCaptureReason = null;
       stopStreaming();
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (detectionTimer) clearInterval(detectionTimer);
@@ -466,6 +483,28 @@ export class LiveAssistController {
       ) {
         return;
       }
+      const lastQueued = inputQueue[inputQueue.length - 1];
+      if (
+        isMouseMoveInput(data) &&
+        lastQueued &&
+        isMouseMoveInput(lastQueued)
+      ) {
+        // Keep only the latest pointer position so fast drags cannot build a
+        // stale mouse-move backlog (each Playwright input command takes time).
+        inputQueue[inputQueue.length - 1] = data;
+        void processInputs();
+        return;
+      }
+      if (
+        isTypeInput(data) &&
+        lastQueued &&
+        isTypeInput(lastQueued) &&
+        data.text
+      ) {
+        lastQueued.text = `${lastQueued.text ?? ""}${data.text}`;
+        void processInputs();
+        return;
+      }
       if (inputQueue.length > 500) return;
       inputQueue.push(data);
       void processInputs();
@@ -494,7 +533,16 @@ export class LiveAssistController {
       stopStreaming();
       finish("aborted", "cancelled", "bot", "Module dihentikan");
     };
-    signal.addEventListener("abort", onAbort, { once: true });
+    const cancelActive = () => {
+      if (!finished) onAbort();
+    };
+    this.cancelActive = cancelActive;
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    }
 
     timeoutTimer = setTimeout(() => {
       if (finished) return;
@@ -516,27 +564,9 @@ export class LiveAssistController {
     }, 700);
 
     try {
-      const result = await Promise.race([
-        finishedPromise,
-        new Promise<LiveAssistOutcome>((resolve) => {
-          const check = () => {
-            if (finished) {
-              resolve(outcome);
-              return;
-            }
-            if (signal.aborted) {
-              onAbort();
-              resolve("aborted");
-              return;
-            }
-            setTimeout(check, 250);
-          };
-          check();
-        }),
-      ]);
-      signal.removeEventListener("abort", onAbort);
-      return result;
+      return await finishedPromise;
     } finally {
+      if (this.cancelActive === cancelActive) this.cancelActive = null;
       signal.removeEventListener("abort", onAbort);
       if (!finished) {
         finished = true;
@@ -587,7 +617,6 @@ export class LiveAssistController {
         const x = mapX();
         const y = mapY();
         await page.mouse.move(x, y);
-        await sleep(16);
         break;
       }
       case "mouseUp":

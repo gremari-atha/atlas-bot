@@ -9,11 +9,13 @@ import {
 import {
   classifyLoginOutcome,
   classifyLoginUrl,
+  classifyOtpSubmissionSnapshot,
   getAccountInfo,
   getCaptchaModal,
   getLoginAlert,
   getLoginSubaccountButton,
   getLoginSubmitButton,
+  getOtherAccountLoginButton,
   getOtpInput,
   getOtpResendButton,
   getOtpVerifyButton,
@@ -24,9 +26,14 @@ import {
   isVerifyCaptchaUrl,
   type LoginOutcome,
   type LoginOutcomeSnapshot,
+  type OtpSubmissionOutcome,
   parseOtpResendSeconds,
 } from "../locators/login.js";
-import { selectLanguage } from "./language-selector.helper.js";
+import {
+  LANGUAGE_MODAL_WAIT_MS,
+  selectLanguage,
+  waitAndSelectLanguage,
+} from "./language-selector.helper.js";
 
 export { classifyLoginOutcome } from "../locators/login.js";
 
@@ -122,14 +129,16 @@ export async function waitForLoginOutcome(
 export async function openLoginPage(page: Page): Promise<void> {
   await page.goto(SELLER_HOME_URL, { waitUntil: "domcontentloaded" });
   await page.waitForLoadState("domcontentloaded").catch(() => {});
-  await selectLanguage(page);
+  await waitAndSelectLanguage(page, LANGUAGE_MODAL_WAIT_MS).catch(() => false);
+  await selectLanguage(page).catch(() => {});
 }
 
 export async function openSubaccountForm(
   page: Page,
   timeoutMs = 30_000,
 ): Promise<void> {
-  await selectLanguage(page);
+  // The language modal can appear after the login form is already visible.
+  await waitAndSelectLanguage(page, 5_000).catch(() => false);
   const button = getLoginSubaccountButton(page);
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
@@ -137,11 +146,26 @@ export async function openSubaccountForm(
     await sleep(350);
     await selectLanguage(page).catch(() => {});
   }
-  await selectLanguage(page);
+  // Make sure a late modal is dismissed before the click can navigate away.
+  await waitAndSelectLanguage(page, 2_000).catch(() => false);
+  await selectLanguage(page).catch(() => {});
   await button.click({ timeout: timeoutMs });
   await sleep(500);
   const accountInput = getSubaccountLoginInput(page);
-  await accountInput.waitFor({ state: "visible", timeout: timeoutMs });
+  const otherAccountButton = getOtherAccountLoginButton(page);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await accountInput.isVisible().catch(() => false)) return;
+    if (await otherAccountButton.isVisible().catch(() => false)) {
+      // Shopee sometimes remembers the main account and shows an account
+      // chooser instead of the subaccount credential form.
+      await otherAccountButton.click({ timeout: 5000 }).catch(() => {});
+      await sleep(600);
+      continue;
+    }
+    await sleep(300);
+  }
+  await accountInput.waitFor({ state: "visible", timeout: 5000 });
 }
 
 export async function submitSubaccountCredentials(
@@ -150,6 +174,7 @@ export async function submitSubaccountCredentials(
   password: string,
 ): Promise<void> {
   await openSubaccountForm(page);
+  await waitAndSelectLanguage(page, 2_000).catch(() => false);
   await selectLanguage(page).catch(() => {});
   await getSubaccountLoginInput(page).fill(loginKey);
   await getSubaccountPasswordInput(page).fill(password);
@@ -172,10 +197,32 @@ export async function submitOtpAndWait(
   value: string,
   timeoutMs = 20_000,
   signal?: AbortSignal,
-): Promise<{ outcome: LoginOutcome; snapshot: LoginOutcomeSnapshot }> {
+): Promise<{ outcome: OtpSubmissionOutcome; snapshot: LoginOutcomeSnapshot }> {
+  const before = await readLoginOutcomeSnapshot(page);
+  const initialAlertText = before.alertText?.trim() || null;
+  let alertCleared = initialAlertText === null;
   await getOtpInput(page).fill(value);
   await getOtpVerifyButton(page).click();
-  return waitForLoginOutcome(page, timeoutMs, signal);
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    signal?.throwIfAborted();
+    const snapshot = await readLoginOutcomeSnapshot(page);
+    const currentAlert = snapshot.alertText?.trim() || null;
+    if (!currentAlert) alertCleared = true;
+    const outcome = classifyOtpSubmissionSnapshot(
+      initialAlertText,
+      snapshot,
+      alertCleared,
+    );
+    if (outcome !== "pending") {
+      return { outcome, snapshot };
+    }
+    await sleep(250, signal);
+  }
+  return {
+    outcome: "pending",
+    snapshot: await readLoginOutcomeSnapshot(page),
+  };
 }
 
 export async function getCurrentAlertText(page: Page): Promise<string | null> {

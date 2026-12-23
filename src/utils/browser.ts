@@ -6,6 +6,10 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Camoucat, DefaultAddons } from "camoucat";
 import type { Browser, BrowserContext, LaunchOptions } from "playwright-core";
+import {
+  type DebugRegistrationMeta,
+  registerDebugContext,
+} from "../core/DebugObserver.js";
 import { getProjectRoot } from "./path.js";
 
 const DEFAULT_LAUNCH_OPTIONS: LaunchOptions = {
@@ -227,6 +231,7 @@ export async function launchBrowser(options?: LaunchOptions): Promise<Browser> {
 export async function createContext(
   browser: Browser,
   storageStatePath?: string,
+  debugMeta?: DebugRegistrationMeta,
 ): Promise<BrowserContext> {
   const contextOptions: Parameters<Browser["newContext"]>[0] = {
     viewport: { width: 1366, height: 768 },
@@ -237,7 +242,15 @@ export async function createContext(
   if (storageStatePath && existsSync(storageStatePath)) {
     contextOptions.storageState = storageStatePath;
   }
-  return browser.newContext(contextOptions);
+  const context = await browser.newContext(contextOptions);
+  // tsx/esbuild keepNames injects `__name(...)` wrappers around helper
+  // functions declared inside page.evaluate callbacks. Define a harmless
+  // browser-side no-op so those callbacks work under `npm run dev` too.
+  await context.addInitScript(
+    "globalThis.__name = globalThis.__name || ((fn) => fn);",
+  );
+  registerDebugContext(context, debugMeta);
+  return context;
 }
 
 export async function saveStorageState(

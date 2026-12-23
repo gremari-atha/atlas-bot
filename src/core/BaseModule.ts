@@ -147,7 +147,10 @@ export abstract class BaseModule {
         this.instanceId,
         storageContextName,
       );
-      const context = await createContext(browser, storagePath);
+      const context = await createContext(browser, storagePath, {
+        instanceId: this.instanceId,
+        contextName,
+      });
       this.browserContexts.set(contextName, context);
       this.logger.debug(
         `Browser context '${contextName}' created from global browser`,

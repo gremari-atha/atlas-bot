@@ -16,7 +16,10 @@ const logger = {
 } as unknown as Logger;
 
 function fakePage(
-  options: { screenshotBytes?: (quality: number) => number } = {},
+  options: {
+    screenshotBytes?: (quality: number) => number;
+    mouseMoveDelayMs?: number;
+  } = {},
 ) {
   const mouseEvents: string[] = [];
   const keyboardEvents: string[] = [];
@@ -51,6 +54,9 @@ function fakePage(
     },
     mouse: {
       move: async (x: number, y: number) => {
+        if (options.mouseMoveDelayMs) {
+          await flush(options.mouseMoveDelayMs);
+        }
         mouseEvents.push(`move:${x.toFixed(0)},${y.toFixed(0)}`);
       },
       down: async () => {
@@ -242,6 +248,126 @@ test("Live Assist creates live_assist request, pauses instance, streams adaptive
       message.data.resolvedBy === "manual",
   );
   assert.ok(resolved);
+  assert.equal(harness.controller.active, false);
+  assert.equal(harness.controller.requestId, null);
+  assert.deepEqual(harness.attention.getActiveIds(), []);
+  assert.equal(harness.eventBus.listenerCount("live-assist:input"), 0);
+  assert.equal(harness.eventBus.listenerCount("live-assist:join"), 0);
+  assert.equal(harness.eventBus.listenerCount("live-assist:leave"), 0);
+});
+
+test("Live Assist dispose stops active run, releases pause and removes listeners", async () => {
+  const harness = createController();
+  const { page } = fakePage({ captchaVisible: true });
+  const run = harness.controller.run(
+    page,
+    { pageLabel: "login" },
+    "modal",
+    new AbortController().signal,
+  );
+  await flush(5);
+  const requestId = String(
+    harness.sent.find((message) => message.event === "bot:attention-create")
+      ?.data.id,
+  );
+  harness.eventBus.emit("live-assist:join", { requestId });
+  await flush(20);
+  assert.equal(harness.controller.active, true);
+  assert.equal(harness.attention.getActiveIds().length, 1);
+
+  harness.controller.dispose();
+  assert.equal(await run, "aborted");
+  assert.equal(harness.controller.active, false);
+  assert.equal(harness.controller.requestId, null);
+  assert.equal(harness.counts().releaseCount, 1);
+  assert.deepEqual(harness.attention.getActiveIds(), []);
+  assert.equal(harness.eventBus.listenerCount("live-assist:input"), 0);
+  assert.equal(harness.eventBus.listenerCount("live-assist:join"), 0);
+});
+
+test("Live Assist coalesces queued mouse moves and typing so input does not lag behind", async () => {
+  const harness = createController();
+  const { page, mouseEvents, keyboardEvents } = fakePage({
+    captchaVisible: true,
+    mouseMoveDelayMs: 5,
+  });
+  const run = harness.controller.run(
+    page,
+    { pageLabel: "auto-reply" },
+    "modal",
+    new AbortController().signal,
+  );
+  await flush(5);
+  const requestId = String(
+    harness.sent.find((message) => message.event === "bot:attention-create")
+      ?.data.id,
+  );
+  harness.eventBus.emit("live-assist:join", { requestId });
+  await flush(20);
+
+  const started = Date.now();
+  harness.eventBus.emit("live-assist:input", {
+    requestId,
+    type: "mouseDown",
+    x: 1,
+    y: 1,
+    button: 0,
+  });
+  for (let i = 2; i <= 40; i++) {
+    harness.eventBus.emit("live-assist:input", {
+      requestId,
+      type: "mouseMove",
+      x: i,
+      y: i,
+    });
+  }
+  harness.eventBus.emit("live-assist:input", {
+    requestId,
+    type: "mouseUp",
+    x: 40,
+    y: 40,
+    button: 0,
+  });
+  const waitUntil = async (predicate: () => boolean) => {
+    const deadline = Date.now() + 600;
+    while (!predicate() && Date.now() < deadline) await flush(5);
+    assert.equal(predicate(), true);
+  };
+  await waitUntil(() => mouseEvents.includes("up"));
+  assert.ok(
+    Date.now() - started < 500,
+    "coalesced drag should finish quickly even with slow mouse commands",
+  );
+  assert.deepEqual(mouseEvents, [
+    "move:1,1",
+    "down",
+    "move:40,40",
+    "move:40,40",
+    "up",
+  ]);
+  assert.ok(mouseEvents.indexOf("down") < mouseEvents.indexOf("up"));
+
+  harness.eventBus.emit("live-assist:input", {
+    requestId,
+    type: "type",
+    text: "a",
+  });
+  harness.eventBus.emit("live-assist:input", {
+    requestId,
+    type: "type",
+    text: "b",
+  });
+  harness.eventBus.emit("live-assist:input", {
+    requestId,
+    type: "type",
+    text: "c",
+  });
+  await waitUntil(() => keyboardEvents.includes("type:bc"));
+  assert.ok(keyboardEvents.includes("type:a"));
+  assert.ok(keyboardEvents.includes("type:bc"));
+
+  harness.eventBus.emit("live-assist:cancel", { requestId });
+  assert.equal(await run, "cancelled");
 });
 
 test("Live Assist guard drops oversized frames at minimum quality and emits warning state", async () => {

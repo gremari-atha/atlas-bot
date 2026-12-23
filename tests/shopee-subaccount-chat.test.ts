@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   classifyBadgeText,
+  ensureWebchatReady,
   normalizeChatRows,
+  readChatRows,
   selectChatCandidates,
 } from "../src/modules/shopee-subaccount/helpers/chat.helper.js";
 import { ShopeeSubaccountModule } from "../src/modules/shopee-subaccount/ShopeeSubaccountModule.js";
@@ -99,6 +101,228 @@ test("pending reply retries only include previously pending rows, never closed r
     candidates.map((row) => row.username),
     ["pending-user", "unread-user"],
   );
+});
+
+test("readChatRows parses username, badge, preview and shop from the live virtualized row DOM", async () => {
+  type FakeElement = {
+    children: FakeElement[];
+    innerText: string;
+    textContent: string;
+    offsetWidth: number;
+    offsetHeight: number;
+    getClientRects(): unknown[];
+    getAttribute(name: string): string | null;
+    querySelector(selector: string): FakeElement | null;
+    lastElementChild?: FakeElement;
+  };
+  const make = (options: {
+    children?: FakeElement[];
+    text?: string;
+    title?: string;
+    height?: number;
+    query?: (selector: string) => FakeElement | null;
+  }): FakeElement => {
+    const element: FakeElement = {
+      children: options.children ?? [],
+      innerText: options.text ?? "",
+      textContent: options.text ?? "",
+      offsetWidth: options.height ? 319 : 0,
+      offsetHeight: options.height ?? 0,
+      getClientRects() {
+        return this.offsetHeight ? [{}] : [];
+      },
+      getAttribute(name: string) {
+        return name === "title" ? (options.title ?? null) : null;
+      },
+      querySelector(selector: string) {
+        return options.query ? options.query(selector) : null;
+      },
+    };
+    return element;
+  };
+
+  const username = make({ text: "wildanyr" });
+  const topRow = make({
+    children: [make({ children: [username] }), make({ text: "23:14" })],
+  });
+  const previewSpan = make({
+    text: "bluepink:main telah bergabung",
+    title: "bluepink:main telah bergabung",
+  });
+  const badge = make({ text: "1" });
+  const previewRow = make({
+    children: [
+      make({
+        children: [previewSpan],
+        query: (selector) =>
+          selector.includes("span[title]") ? previewSpan : null,
+      }),
+      make({
+        query: (selector) => (selector === ":scope > div" ? badge : null),
+      }),
+    ],
+  });
+  const shop = make({ text: "(ID) redpink.str" });
+  const shopRow = make({});
+  shopRow.lastElementChild = shop;
+  const column = make({ children: [topRow, previewRow, shopRow] });
+  const content = make({ children: [make({}), column] });
+  const row = make({ children: [content], height: 84 });
+  const fakeDocument = {
+    querySelectorAll(selector: string) {
+      return selector.includes("rowgroup") ? [row] : [];
+    },
+  };
+  const globalScope = globalThis as {
+    document?: unknown;
+    __name?: (fn: unknown) => unknown;
+  };
+  const previousDocument = globalScope.document;
+  const previousName = globalScope.__name;
+  globalScope.document = fakeDocument;
+  globalScope.__name = (fn) => fn;
+  try {
+    const rows = await readChatRows({
+      evaluate: async (fn: () => unknown) => fn(),
+    } as never);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].username, "wildanyr");
+    assert.equal(rows[0].time, "23:14");
+    assert.equal(rows[0].preview, "bluepink:main telah bergabung");
+    assert.equal(rows[0].shopRaw, "(ID) redpink.str");
+    assert.equal(rows[0].shopName, "redpink.str");
+    assert.equal(rows[0].badge, "1");
+    assert.equal(rows[0].status, "unread");
+  } finally {
+    globalScope.document = previousDocument;
+    globalScope.__name = previousName;
+  }
+});
+
+class FakeWebchatPage {
+  rowCount: number;
+  readonly rowsAfterCycles: number;
+  readonly reloadRecovers: boolean;
+  readonly tabClicks: string[] = [];
+  reloadCalls = 0;
+  agentCycles = 0;
+  agentClicked = false;
+
+  constructor(rowsAfterCycles: number, reloadRecovers = false) {
+    this.rowsAfterCycles = rowsAfterCycles;
+    this.reloadRecovers = reloadRecovers;
+    this.rowCount = rowsAfterCycles === 0 ? 2 : 0;
+  }
+
+  url(): string {
+    return "https://seller.shopee.co.id/webchat/conversations";
+  }
+
+  async evaluate(): Promise<boolean> {
+    return false;
+  }
+
+  async reload(): Promise<void> {
+    this.reloadCalls++;
+    if (this.reloadRecovers) this.rowCount = 2;
+  }
+
+  locator(selector: string) {
+    const page = this;
+    const locator = {
+      first() {
+        return locator;
+      },
+      last() {
+        return locator;
+      },
+      filter() {
+        return locator;
+      },
+      async count() {
+        return selector.includes("rowgroup") ? page.rowCount : 0;
+      },
+      async isVisible() {
+        return false;
+      },
+      async innerText() {
+        return selector === ".shopee-react-select .trigger"
+          ? "Mode Respon"
+          : "";
+      },
+      async textContent() {
+        return "";
+      },
+      async waitFor() {},
+      async click() {},
+    };
+    return locator;
+  }
+
+  getByText(text: string) {
+    const page = this;
+    return {
+      first() {
+        return this;
+      },
+      async isVisible() {
+        return text === "Pelanggan" || text === "Agent";
+      },
+      async waitFor() {},
+      async click() {
+        page.tabClicks.push(text);
+        if (text === "Agent") {
+          page.agentClicked = true;
+          return;
+        }
+        if (text === "Pelanggan" && page.agentClicked) {
+          page.agentClicked = false;
+          page.agentCycles++;
+          if (page.agentCycles >= page.rowsAfterCycles) {
+            page.rowCount = 2;
+          }
+        }
+      },
+    };
+  }
+}
+
+test("empty chat list recovers via Agent -> Pelanggan switch before reloading", async () => {
+  const page = new FakeWebchatPage(2);
+  await ensureWebchatReady(page as never, {
+    listWaitMs: 1,
+    tabSwitchDelayMs: 5,
+    tabResultWaitMs: 10,
+  });
+
+  assert.deepEqual(page.tabClicks, [
+    "Agent",
+    "Pelanggan",
+    "Agent",
+    "Pelanggan",
+  ]);
+  assert.equal(page.reloadCalls, 0);
+  assert.equal(page.rowCount, 2);
+});
+
+test("chat list reloads only after three Agent -> Pelanggan attempts fail", async () => {
+  const page = new FakeWebchatPage(99, true);
+  await ensureWebchatReady(page as never, {
+    listWaitMs: 1,
+    tabSwitchDelayMs: 5,
+    tabResultWaitMs: 10,
+  });
+
+  assert.deepEqual(page.tabClicks, [
+    "Agent",
+    "Pelanggan",
+    "Agent",
+    "Pelanggan",
+    "Agent",
+    "Pelanggan",
+  ]);
+  assert.equal(page.reloadCalls, 1);
+  assert.equal(page.rowCount, 2);
 });
 
 test("auto-reply loop is registered only when auto_reply_chat is enabled with 30s default", () => {

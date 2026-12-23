@@ -2,6 +2,7 @@ import type { Locator, Page } from "playwright-core";
 import { sleep } from "../../../utils/time.js";
 import { CHAT_SEND_CONFIRM_DELAY_MS, MIN_WAIT_TIME_MS } from "../constants.js";
 import {
+  getAgentTab,
   getChatRows,
   getModeResponOption,
   getModeTrigger,
@@ -77,8 +78,7 @@ export async function readChatRows(page: Page): Promise<ChatRow[]> {
           const topRow = column?.children?.[0];
           const previewRow = column?.children?.[1];
           const shopRow = column?.children?.[2];
-          const usernameEl =
-            topRow?.children?.[0]?.children?.[0]?.children?.[0];
+          const usernameEl = topRow?.children?.[0]?.children?.[0];
           const timeEl = topRow?.children?.[1];
           const previewEl =
             previewRow?.children?.[0]?.querySelector?.("span[title]") ??
@@ -204,6 +204,55 @@ async function handleLoginRedirect(
   return false;
 }
 
+async function ensureWebchatModeRespon(
+  page: Page,
+  options: {
+    signal?: AbortSignal;
+    onCaptcha?: () => Promise<void>;
+  },
+  triggerTimeoutMs = 30_000,
+): Promise<{ mode: string; switched: boolean }> {
+  const trigger = getModeTrigger(page);
+  await trigger.waitFor({ state: "visible", timeout: triggerTimeoutMs });
+  let mode = ((await trigger.innerText().catch(() => "")) ?? "").trim();
+  if (/Mode Respon/i.test(mode)) return { mode, switched: false };
+
+  let switched = false;
+  let lastError: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    options.signal?.throwIfAborted();
+    if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+    const option = getModeResponOption(page);
+    if (!(await option.isVisible().catch(() => false))) {
+      await trigger.click({ timeout: 5000 }).catch((error) => {
+        lastError = error;
+      });
+      await sleep(600, options.signal);
+    }
+    if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+    const appeared = await option
+      .waitFor({ state: "visible", timeout: 5000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!appeared) {
+      await page.keyboard.press("Escape").catch(() => {});
+      await sleep(300, options.signal);
+      continue;
+    }
+    await option.click({ timeout: 5000, force: true });
+    switched = true;
+    for (let i = 0; i < 30; i++) {
+      mode = ((await trigger.innerText().catch(() => "")) ?? "").trim();
+      if (/Mode Respon/i.test(mode)) return { mode, switched };
+      await sleep(300, options.signal);
+    }
+  }
+  if (lastError instanceof Error) throw lastError;
+  throw new Error(
+    `Gagal switch chat ke Mode Respon (mode sekarang: ${mode || "kosong"})`,
+  );
+}
+
 export async function ensureWebchatReady(
   page: Page,
   options: {
@@ -211,29 +260,14 @@ export async function ensureWebchatReady(
     onCaptcha?: () => Promise<void>;
     onLoginNeeded?: () => Promise<void>;
     allowRecoveryReload?: boolean;
+    listWaitMs?: number;
+    tabSwitchDelayMs?: number;
+    tabResultWaitMs?: number;
   } = {},
 ): Promise<void> {
   if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
   if (await handleLoginRedirect(page, options)) return;
-  const trigger = getModeTrigger(page);
-  await trigger.waitFor({ state: "visible", timeout: 30_000 });
-  if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
-  let mode = ((await trigger.innerText().catch(() => "")) ?? "").trim();
-  let switched = false;
-  if (!/Mode Respon/i.test(mode)) {
-    await trigger.click();
-    await sleep(600, options.signal);
-    if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
-    const option = getModeResponOption(page);
-    await option.waitFor({ state: "visible", timeout: 10_000 });
-    await option.click({ timeout: 5000, force: true });
-    switched = true;
-    for (let i = 0; i < 30; i++) {
-      mode = ((await trigger.innerText().catch(() => "")) ?? "").trim();
-      if (/Mode Respon/i.test(mode)) break;
-      await sleep(300, options.signal);
-    }
-  }
+  const { mode, switched } = await ensureWebchatModeRespon(page, options);
   if (/Mode Respon/i.test(mode)) {
     await getPelangganTab(page).waitFor({ state: "visible", timeout: 15_000 });
   }
@@ -245,7 +279,8 @@ export async function ensureWebchatReady(
     .catch(() => 0);
   if (count === 0) {
     const started = Date.now();
-    while (Date.now() - started < 6000) {
+    const initialWaitMs = options.listWaitMs ?? 6000;
+    while (Date.now() - started < initialWaitMs) {
       if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
       if (await handleLoginRedirect(page, options)) return;
       count = await getChatRows(page)
@@ -255,27 +290,46 @@ export async function ensureWebchatReady(
       await sleep(400, options.signal);
     }
   }
+  if (count === 0) {
+    // Shopee sometimes keeps the Pelanggan list empty after switching to
+    // Mode Respon. Switching to Agent, waiting 5s, then back to Pelanggan
+    // refills the list without reloading the realtime webchat page.
+    const tabSwitchDelayMs = options.tabSwitchDelayMs ?? 5000;
+    for (let attempt = 1; attempt <= 3 && count === 0; attempt++) {
+      options.signal?.throwIfAborted();
+      if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+      if (await handleLoginRedirect(page, options)) return;
+      const agentTab = getAgentTab(page);
+      if (await agentTab.isVisible().catch(() => false)) {
+        await agentTab.click({ timeout: 5000 }).catch(() => {});
+        await sleep(tabSwitchDelayMs, options.signal);
+      }
+      if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
+      if (await handleLoginRedirect(page, options)) return;
+      const pelangganTab = getPelangganTab(page);
+      if (await pelangganTab.isVisible().catch(() => false)) {
+        await pelangganTab.click({ timeout: 5000 }).catch(() => {});
+      }
+      const tabDeadline = Date.now() + (options.tabResultWaitMs ?? 2000);
+      while (Date.now() < tabDeadline) {
+        count = await getChatRows(page)
+          .count()
+          .catch(() => 0);
+        if (count > 0) break;
+        await sleep(300, options.signal);
+      }
+      if (count === 0) {
+        await scrollChatListToTop(page);
+      }
+    }
+  }
   if (count === 0 && options.allowRecoveryReload !== false) {
-    // Recovery reload only when the list stays empty after waiting.
+    // Reload recovery only after three Agent -> Pelanggan attempts fail.
     await page.reload({ waitUntil: "domcontentloaded" });
     await sleep(1500, options.signal);
     if (await isCaptchaModalVisible(page)) await options.onCaptcha?.();
     if (await handleLoginRedirect(page, options)) return;
-    const triggerAfterReload = getModeTrigger(page);
-    await triggerAfterReload
-      .waitFor({ state: "visible", timeout: 15_000 })
-      .catch(() => {});
-    mode = (
-      (await triggerAfterReload.innerText().catch(() => "")) ?? ""
-    ).trim();
-    if (!/Mode Respon/i.test(mode)) {
-      await triggerAfterReload.click().catch(() => {});
-      await sleep(500);
-      await getModeResponOption(page)
-        .click({ timeout: 5000, force: true })
-        .catch(() => {});
-      await sleep(1000);
-    }
+    await ensureWebchatModeRespon(page, options, 15_000);
     await getPelangganTab(page)
       .waitFor({ state: "visible", timeout: 10_000 })
       .catch(() => {});

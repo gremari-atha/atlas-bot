@@ -14,6 +14,14 @@ export const getLoginSubaccountButton = (page: Page) =>
     })
     .first();
 
+export const getOtherAccountLoginButton = (page: Page) =>
+  page
+    .locator("button, a, [role='button']")
+    .filter({
+      hasText: /Log\s*in dengan akun lain|Log\s*in with another account/i,
+    })
+    .first();
+
 /** Stable fallback selectors survive raw i18n keys (`sla_*`) after session expiry. */
 export const LOGIN_ACCOUNT_SELECTOR =
   'input.shopee-input__input[type="text"], input[placeholder="Nama/nama sub akun/no. handphone/email"], input[placeholder="sla_login_placeholder_account"], input[name="loginKey"]';
@@ -136,6 +144,35 @@ export function classifyLoginOutcome(
 }
 
 export const MAX_OTP_ATTEMPTS_DEFAULT = 3;
+
+export type OtpSubmissionOutcome =
+  | "success"
+  | "captcha"
+  | "invalid_credentials"
+  | "otp"
+  | "pending";
+
+/**
+ * Klasifikasi hasil submit OTP. Halaman OTP yang masih tampil tanpa alert
+ * bukan hasil final (masih loading/verifikasi), jadi tetap "pending" sampai
+ * sukses, captcha, atau alert error baru/berubah muncul.
+ */
+export function classifyOtpSubmissionSnapshot(
+  initialAlertText: string | null,
+  snapshot: LoginOutcomeSnapshot,
+  alertCleared: boolean,
+): OtpSubmissionOutcome {
+  if (snapshot.accountInfoVisible) return "success";
+  if (snapshot.captchaModalVisible || isVerifyCaptchaUrl(snapshot.url)) {
+    return "captcha";
+  }
+  const initial = initialAlertText?.trim() || null;
+  const current = snapshot.alertText?.trim() || null;
+  if (current && (current !== initial || alertCleared)) {
+    return isInvalidCredentialMessage(current) ? "invalid_credentials" : "otp";
+  }
+  return "pending";
+}
 
 export function evaluateOtpAttempt(
   attempt: number,

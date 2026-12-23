@@ -65,6 +65,10 @@ class FakeNavigationPage {
 
   async waitForLoadState() {}
 
+  isClosed() {
+    return false;
+  }
+
   url() {
     return this.currentUrl;
   }
@@ -197,6 +201,10 @@ class TestNavigationModule extends ShopeeSubaccountModule {
       signal,
     );
   }
+
+  setOrderPage(page: unknown) {
+    (this as any).orderPage = page;
+  }
 }
 
 function createModule() {
@@ -278,6 +286,43 @@ test("navigateWithLogin detects a delayed /portal/shop redirect to login and ret
       2,
     );
     assert.equal(page.currentUrl, "https://seller.shopee.co.id/portal/shop");
+  } finally {
+    db.close();
+  }
+});
+
+test("non-processing tab never starts a second login when processing tab is already authenticated", async () => {
+  const { db, module } = createModule();
+  try {
+    await module.setupSchema();
+    const orderPage = new FakeNavigationPage({
+      loginFormVisible: false,
+      loggedIn: true,
+      dialogVisible: false,
+    });
+    module.setOrderPage(orderPage);
+    const chatPage = new FakeNavigationPage({
+      loginFormVisible: true,
+      loggedIn: false,
+      dialogVisible: true,
+    });
+    chatPage.currentUrl = chatPage.loginUrl;
+    const signal = new AbortController().signal;
+
+    const handled = await module.guard(
+      chatPage as never,
+      "auto-reply:session-check",
+      "https://seller.shopee.co.id/webchat",
+      signal,
+    );
+
+    assert.equal(handled, true);
+    assert.equal(module.loginCalls, 0);
+    assert.equal(chatPage.languageClicks, 1);
+    assert.equal(
+      chatPage.gotoUrls[chatPage.gotoUrls.length - 1],
+      "https://seller.shopee.co.id/webchat",
+    );
   } finally {
     db.close();
   }

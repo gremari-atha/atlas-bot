@@ -8,6 +8,7 @@ import type { AuthCredentials } from "./core/auth.js";
 import { ConfigLoader } from "./core/ConfigLoader.js";
 import { Connector } from "./core/Connector.js";
 import { Database } from "./core/Database.js";
+import { startDebugObserver, stopDebugObserver } from "./core/DebugObserver.js";
 import { EventBus } from "./core/EventBus.js";
 import { Logger } from "./core/Logger.js";
 import { TaskManager } from "./core/TaskManager.js";
@@ -73,6 +74,7 @@ export class Application {
     this.eventBus = new EventBus();
     this.logger.setEventBus(this.eventBus);
     this.logger.info("EventBus initialized");
+    await startDebugObserver(this.logger);
 
     // 6. Initialize task manager
     this.taskManager = new TaskManager(
@@ -275,6 +277,7 @@ export class Application {
         this.heartbeatInterval = null;
       }
       await attempt(() => this.connector?.disconnect());
+      await attempt(() => stopDebugObserver());
       this.logger?.info("Shutdown complete");
       await attempt(() => this.logger?.close());
       await attempt(() => this.db?.close());
