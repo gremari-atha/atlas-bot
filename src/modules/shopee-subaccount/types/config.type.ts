@@ -16,6 +16,8 @@ export interface ShopeeSubaccountConfig {
   live_assist_fps?: number;
   live_assist_jpeg_quality?: number;
   live_assist_max_frame_kb?: number;
+  fetch_mode?: boolean;
+  fetch_reload_shop_time?: number;
   loop_intervals?: Record<string, number>;
 }
 
@@ -27,6 +29,17 @@ export function getOtpTimeoutSeconds(config: ShopeeSubaccountConfig): number {
 export function getMaxLoginAttempts(config: ShopeeSubaccountConfig): number {
   const value = Number(config.max_login_attempts);
   return Number.isFinite(value) && value >= 1 ? Math.floor(value) : 3;
+}
+
+export function getFetchMode(config: ShopeeSubaccountConfig): boolean {
+  return config.fetch_mode === true;
+}
+
+export function getFetchReloadShopTimeMs(
+  config: ShopeeSubaccountConfig,
+): number {
+  const value = Number(config.fetch_reload_shop_time);
+  return Number.isFinite(value) && value > 0 ? value * 1000 : 300_000;
 }
 
 export function getLiveAssistConfig(config: ShopeeSubaccountConfig) {

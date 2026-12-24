@@ -80,6 +80,8 @@ follow_up_messages = ["Halo kak! Pesanan sudah kami kirimkan ya.", "Semoga baran
 # live_assist_fps = 2
 # live_assist_jpeg_quality = 58
 # live_assist_max_frame_kb = 650
+# fetch_mode = false
+# fetch_reload_shop_time = 300
 
 
 # THIS IS EXAMPLE TO USE NETFLIX MODULE, JUST RUN 1 NETFLIX MODULE EACH BOT INSTANCE.

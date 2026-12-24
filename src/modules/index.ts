@@ -233,6 +233,18 @@ export const moduleSchemas: ModuleSchema[] = [
         type: "number",
         defaultValue: 650,
       },
+      {
+        key: "fetch_mode",
+        label: "Fetch Mode (Shop Switch & Order Discovery)",
+        type: "boolean",
+        defaultValue: false,
+      },
+      {
+        key: "fetch_reload_shop_time",
+        label: "Interval Reload /portal/shop Mode Fetch (detik)",
+        type: "number",
+        defaultValue: 300,
+      },
     ],
   },
   {

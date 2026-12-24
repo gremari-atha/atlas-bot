@@ -236,6 +236,7 @@ export function setSubmitRequestId(
 export interface ShopSyncInput {
   shopUsername: string;
   shopName: string;
+  shopId?: number | null;
 }
 
 export function syncShops(

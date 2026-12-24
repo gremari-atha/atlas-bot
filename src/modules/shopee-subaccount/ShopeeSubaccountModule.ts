@@ -19,6 +19,8 @@ import {
   generateAccountTransaction,
 } from "./api.js";
 import {
+  FETCH_FALLBACK_MAX_CYCLES,
+  FETCH_RETRY_MAX_ATTEMPTS,
   MAX_RETRY_ATTEMPT,
   ORDER_DETAIL_URL,
   ORDER_LIST_URL,
@@ -93,6 +95,12 @@ import {
   upsertDiscoveredOrder,
 } from "./helpers/db.helper.js";
 import {
+  type FetchOrdersResult,
+  type FetchSwitchResult,
+  fetchSwitchShop,
+  fetchToShipOrderIds,
+} from "./helpers/fetch.helper.js";
+import {
   LANGUAGE_MODAL_WAIT_MS,
   selectLanguage,
   waitAndSelectLanguage,
@@ -135,6 +143,7 @@ import {
 import { generateItemPayload } from "./helpers/product-payload.helper.js";
 import {
   clickShopDetail,
+  type ParsedShop,
   readPortalShops,
   waitForAccountInfoMatches,
 } from "./helpers/shop.helper.js";
@@ -152,6 +161,8 @@ import type {
   TransactionAccountPayload,
 } from "./types/api.type.js";
 import {
+  getFetchMode,
+  getFetchReloadShopTimeMs,
   getMaxLoginAttempts,
   getOtpTimeoutSeconds,
   type ShopeeSubaccountConfig,
@@ -169,6 +180,10 @@ export class ShopeeSubaccountModule extends BaseModule {
   private chatCriticalBusy = false;
   private shopSwitchLease = false;
   private chatWaitingForLease = false;
+  private lastFetchPortalLoadedAt = 0;
+  private fetchFallbackRemainingCycles = 0;
+  private fetchProbeDue = false;
+  private loginSuccessCount = 0;
   private readonly liveAssistController: LiveAssistController;
 
   constructor(
@@ -572,6 +587,7 @@ export class ShopeeSubaccountModule extends BaseModule {
         await this.performLoginAttempt(page, signal);
         await this.saveSession("shopee");
         resetFailureCount(this.db, this.instanceId);
+        this.loginSuccessCount++;
         this.logger.info("Login Shopee subaccount berhasil");
         return;
       } catch (error) {
@@ -1147,7 +1163,7 @@ export class ShopeeSubaccountModule extends BaseModule {
     }
   }
 
-  private async ensurePortalTable(
+  protected async ensurePortalTable(
     page: Page,
     phaseLabel: string,
     signal: AbortSignal,
@@ -1181,8 +1197,14 @@ export class ShopeeSubaccountModule extends BaseModule {
     const context = await this.getOrCreateContext("shopee");
     if (!this.orderPage || this.orderPage.isClosed()) {
       this.orderPage = await createShopeeSubaccountPage(context);
+      this.lastFetchPortalLoadedAt = 0;
     }
     const page = this.orderPage;
+
+    if (getFetchMode(this.moduleConfig)) {
+      await this.runFetchOrderDiscovery(page, signal);
+      return;
+    }
 
     await this.ensureLoggedInBeforePortal(page, signal);
     await this.navigateWithLogin(
@@ -1204,6 +1226,38 @@ export class ShopeeSubaccountModule extends BaseModule {
     }
     await selectLanguage(page).catch(() => {});
 
+    const shops = await this.syncPortalShops(page);
+    let completedFullCycle = true;
+    for (const shop of shops) {
+      signal.throwIfAborted();
+      if (this.isSuspended()) {
+        completedFullCycle = false;
+        break;
+      }
+      await this.waitForChatIdle(signal);
+      this.shopSwitchLease = true;
+      try {
+        await this.visitShopForOrders(
+          page,
+          shop.shopUsername,
+          shop.shopName,
+          signal,
+        );
+      } finally {
+        this.shopSwitchLease = false;
+      }
+      // Give a waiting chat cycle a chance to claim its critical section
+      // before this loop starts the next shop visit.
+      if (this.chatWaitingForLease) {
+        await sleep(150, signal);
+      }
+    }
+    if (completedFullCycle && !this.isSuspended()) {
+      await this.saveSessionBestEffort("order-discovery:non-fetch");
+    }
+  }
+
+  protected async syncPortalShops(page: Page): Promise<ParsedShop[]> {
     const parsedShops = await readPortalShops(page);
     const sync = syncShops(this.db, this.instanceId, parsedShops);
     if (sync.removed.length > 0) {
@@ -1224,31 +1278,391 @@ export class ShopeeSubaccountModule extends BaseModule {
         SHOP_NOT_REGISTERED_MESSAGE,
       );
     }
+    return sync.listed.map((shop) => ({
+      shopUsername: shop.shopUsername,
+      shopName: shop.shopName,
+      shopId: shop.shopId ?? null,
+    }));
+  }
 
-    for (const shop of sync.listed) {
+  private async saveSessionBestEffort(phaseLabel: string): Promise<void> {
+    try {
+      await this.saveSession("shopee");
+      this.logger.debug(`Session Shopee disimpan (${phaseLabel})`);
+    } catch (error) {
+      this.logger.warn(
+        `Gagal menyimpan session Shopee (${phaseLabel}): ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  private isPortalShopPage(page: Page): boolean {
+    return page.url().includes(URL_PATTERNS.PORTAL_SHOP);
+  }
+
+  protected async checkFetchPortalLoggedOut(page: Page): Promise<boolean> {
+    return isLoginPageVisible(page).catch(() => false);
+  }
+
+  private async runFetchOrderDiscovery(
+    page: Page,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const pageIsPortal = this.isPortalShopPage(page);
+    const reloadIntervalMs = getFetchReloadShopTimeMs(this.moduleConfig);
+    const elapsed = Date.now() - this.lastFetchPortalLoadedAt;
+    const shouldLoadPortal =
+      !pageIsPortal ||
+      this.lastFetchPortalLoadedAt === 0 ||
+      elapsed >= reloadIntervalMs;
+
+    if (shouldLoadPortal) {
+      const mode = pageIsPortal
+        ? "reload"
+        : this.lastFetchPortalLoadedAt === 0
+          ? "initial"
+          : "navigate";
+      const loaded = await this.loadFetchPortalPage(
+        page,
+        "order-discovery:portal",
+        signal,
+        mode,
+      );
+      if (!loaded.tableReady) {
+        this.logger.warn(
+          "Tabel toko /portal/shop tidak ditemukan; siklus fetch dilewati",
+        );
+        return;
+      }
+    } else {
+      await this.guardPageAfterNavigation(
+        page,
+        "order-discovery:portal",
+        PORTAL_SHOP_URL,
+        signal,
+      );
+    }
+    await selectLanguage(page).catch(() => {});
+
+    const shops = await this.syncPortalShops(page);
+    if (!shops.length) {
+      this.logger.debug("Registry toko kosong; siklus fetch dilewati");
+      return;
+    }
+
+    const startedInFallback = this.fetchFallbackRemainingCycles > 0;
+    let completedFullCycle = true;
+    for (const shop of shops) {
       signal.throwIfAborted();
-      if (this.isSuspended()) return;
+      if (this.isSuspended()) {
+        completedFullCycle = false;
+        break;
+      }
       await this.waitForChatIdle(signal);
       this.shopSwitchLease = true;
       try {
-        await this.visitShopForOrders(
-          page,
-          shop.shopUsername,
-          shop.shopName,
-          signal,
-        );
+        await this.processShopInFetchCycle(page, shop, signal);
       } finally {
         this.shopSwitchLease = false;
       }
-      // Give a waiting chat cycle a chance to claim its critical section
-      // before this loop starts the next shop visit.
       if (this.chatWaitingForLease) {
         await sleep(150, signal);
       }
     }
+
+    if (
+      completedFullCycle &&
+      !this.isSuspended() &&
+      startedInFallback &&
+      this.fetchFallbackRemainingCycles > 0
+    ) {
+      this.fetchFallbackRemainingCycles--;
+      if (this.fetchFallbackRemainingCycles === 0) {
+        this.fetchProbeDue = true;
+        this.logger.info(
+          `Fallback redirect ${FETCH_FALLBACK_MAX_CYCLES} putaran penuh selesai; putaran berikutnya mencoba mode fetch lagi`,
+        );
+      } else {
+        this.logger.info(
+          `Fallback redirect tersisa ${this.fetchFallbackRemainingCycles} putaran penuh`,
+        );
+      }
+    }
   }
 
-  private async visitShopForOrders(
+  private async loadFetchPortalPage(
+    page: Page,
+    phaseLabel: string,
+    signal: AbortSignal,
+    mode: "initial" | "reload" | "navigate",
+  ): Promise<{ tableReady: boolean; loggedOut: boolean }> {
+    let loggedOut = false;
+    if (mode === "initial") {
+      await this.ensureLoggedInBeforePortal(page, signal);
+      await this.navigateWithLogin(page, PORTAL_SHOP_URL, phaseLabel, signal);
+    } else if (mode === "navigate") {
+      await this.navigateWithLogin(page, PORTAL_SHOP_URL, phaseLabel, signal);
+    } else {
+      try {
+        await page.reload({ waitUntil: "domcontentloaded" });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        this.logger.warn(
+          `Reload /portal/shop gagal (${phaseLabel}): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      await page.waitForLoadState("domcontentloaded").catch(() => {});
+      loggedOut = await this.checkFetchPortalLoggedOut(page);
+      if (loggedOut) {
+        this.logger.info(
+          `Sesi Shopee ter-logout saat reload /portal/shop (${phaseLabel}); menjalankan login sub akun`,
+        );
+      }
+      await this.guardPageAfterNavigation(
+        page,
+        phaseLabel,
+        PORTAL_SHOP_URL,
+        signal,
+      );
+    }
+    const tableReady = await this.ensurePortalTable(page, phaseLabel, signal);
+    if (tableReady) {
+      await selectLanguage(page).catch(() => {});
+      this.lastFetchPortalLoadedAt = Date.now();
+      await this.saveSessionBestEffort(phaseLabel);
+    }
+    return { tableReady, loggedOut };
+  }
+
+  private async processShopInFetchCycle(
+    page: Page,
+    shop: ParsedShop,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.fetchFallbackRemainingCycles === 0) {
+      const outcome = await this.tryDiscoverShopViaFetch(page, shop, signal);
+      if (outcome.ok) {
+        await this.completeShopDiscovery(
+          shop.shopUsername,
+          shop.shopName,
+          outcome.orderIds,
+          signal,
+        );
+        return;
+      }
+      if (signal.aborted) return;
+      if (this.isSuspended()) return;
+      this.enterFetchFallback(shop.shopUsername, outcome.error);
+    }
+    await this.visitShopForOrders(
+      page,
+      shop.shopUsername,
+      shop.shopName,
+      signal,
+    );
+  }
+
+  private enterFetchFallback(shopUsername: string, error: string): void {
+    this.fetchFallbackRemainingCycles = FETCH_FALLBACK_MAX_CYCLES;
+    this.fetchProbeDue = false;
+    this.logger.warn(
+      `Mode fetch untuk toko ${shopUsername} gagal setelah ${FETCH_RETRY_MAX_ATTEMPTS} retry (${error}); fallback redirect UI aktif untuk ${FETCH_FALLBACK_MAX_CYCLES} putaran penuh semua toko`,
+    );
+  }
+
+  protected async fetchSwitchToShop(
+    page: Page,
+    shopId: number,
+    shopUsername: string,
+  ): Promise<FetchSwitchResult> {
+    return fetchSwitchShop(page, shopId, shopUsername);
+  }
+
+  protected async fetchShopOrderIds(page: Page): Promise<FetchOrdersResult> {
+    return fetchToShipOrderIds(page);
+  }
+
+  protected fetchRetryBackoffMs(retryNumber: number): number {
+    return jitter(500 * 2 ** (retryNumber - 1));
+  }
+
+  private async attemptFetchShop(
+    page: Page,
+    shop: ParsedShop,
+    signal: AbortSignal,
+  ): Promise<{ ok: true; orderIds: string[] } | { ok: false; error: string }> {
+    signal.throwIfAborted();
+    if (shop.shopId === null) {
+      return {
+        ok: false,
+        error: `shopId tidak tersedia untuk toko ${shop.shopUsername}`,
+      };
+    }
+    try {
+      const switched = await this.fetchSwitchToShop(
+        page,
+        shop.shopId,
+        shop.shopUsername,
+      );
+      if (!switched.ok) {
+        return {
+          ok: false,
+          error: `${switched.stage}: ${switched.error}`,
+        };
+      }
+      const orders = await this.fetchShopOrderIds(page);
+      if (!orders.ok) {
+        return {
+          ok: false,
+          error: `${orders.stage}: ${orders.error}`,
+        };
+      }
+      return { ok: true, orderIds: orders.orderIds };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  private async tryDiscoverShopViaFetch(
+    page: Page,
+    shop: ParsedShop,
+    signal: AbortSignal,
+  ): Promise<{ ok: true; orderIds: string[] } | { ok: false; error: string }> {
+    let retryCount = 0;
+    let loginRecoveries = 0;
+    let lastError = "";
+    if (this.fetchProbeDue) {
+      this.logger.info(
+        `Mencoba mode fetch lagi (probe) untuk toko ${shop.shopUsername}`,
+      );
+    }
+
+    while (true) {
+      signal.throwIfAborted();
+      if (this.isSuspended()) {
+        throw new LoginSuspendedError("Instance sedang disuspend");
+      }
+      const attempt = await this.attemptFetchShop(page, shop, signal);
+      if (attempt.ok) {
+        if (this.fetchProbeDue) {
+          this.logger.info(
+            `Probe mode fetch berhasil untuk toko ${shop.shopUsername}; kembali ke mode fetch`,
+          );
+          this.fetchProbeDue = false;
+        }
+        return attempt;
+      }
+      if (signal.aborted) {
+        signal.throwIfAborted();
+      }
+      lastError = attempt.error;
+      this.logger.warn(
+        `Fetch toko ${shop.shopUsername} gagal: ${lastError}; reload /portal/shop untuk cek status login`,
+      );
+      const loginCountBeforeReload = this.loginSuccessCount;
+      const reloaded = await this.loadFetchPortalPage(
+        page,
+        `order-discovery:${shop.shopUsername}:fetch-reload`,
+        signal,
+        "reload",
+      );
+      const recoveredLogin = this.loginSuccessCount !== loginCountBeforeReload;
+      if (!reloaded.tableReady) {
+        lastError = `${lastError}; tabel toko tidak siap setelah reload`;
+      }
+      if (reloaded.loggedOut || recoveredLogin) {
+        if (loginRecoveries < 1) {
+          loginRecoveries++;
+          retryCount = 0;
+          this.logger.info(
+            `Sesi Shopee logout terdeteksi setelah reload; login selesai, mencoba fetch ulang untuk toko ${shop.shopUsername}`,
+          );
+          continue;
+        }
+        return {
+          ok: false,
+          error: `${lastError}; sesi logout berulang setelah login`,
+        };
+      }
+      if (retryCount >= FETCH_RETRY_MAX_ATTEMPTS) {
+        return { ok: false, error: lastError };
+      }
+      retryCount++;
+      const delay = this.fetchRetryBackoffMs(retryCount);
+      this.logger.info(
+        `Retry fetch toko ${shop.shopUsername} (${retryCount}/${FETCH_RETRY_MAX_ATTEMPTS})`,
+      );
+      if (delay > 0) await sleep(delay, signal);
+      await this.guardPageAfterNavigation(
+        page,
+        `order-discovery:${shop.shopUsername}:fetch-retry`,
+        PORTAL_SHOP_URL,
+        signal,
+      );
+    }
+  }
+
+  private async completeShopDiscovery(
+    shopUsername: string,
+    shopName: string,
+    orderIds: string[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    let inserted = 0;
+    for (const orderId of orderIds) {
+      if (
+        upsertDiscoveredOrder(this.db, this.instanceId, {
+          orderId,
+          shopUsername,
+          shopName,
+        })
+      ) {
+        inserted++;
+      }
+    }
+    if (inserted > 0) {
+      this.logger.info(
+        `Menemukan ${inserted} order baru untuk toko ${shopUsername}`,
+      );
+    }
+    const claimed = claimQueuedOrdersForShop(
+      this.db,
+      this.instanceId,
+      shopUsername,
+      (taskId, order) => {
+        this.taskManager.enqueueTask({
+          id: taskId,
+          moduleInstanceId: this.instanceId,
+          type: "processOrder",
+          payload: {
+            orderId: order.orderId,
+            shopUsername: order.shopUsername,
+            shopName: order.shopName,
+          },
+        });
+      },
+    );
+    if (claimed.length > 0) {
+      this.logger.info(
+        `Enqueued ${claimed.length} order untuk toko ${shopUsername}`,
+      );
+    }
+    await this.waitForShopOrdersTerminal(shopUsername, signal);
+    if (!this.isSuspended()) {
+      await this.runDueFollowUpsForShop(shopUsername, shopName, signal);
+    }
+    setShopError(this.db, this.instanceId, shopUsername, null);
+  }
+
+  protected async visitShopForOrders(
     page: Page,
     shopUsername: string,
     shopName: string,
@@ -1384,50 +1798,12 @@ export class ShopeeSubaccountModule extends BaseModule {
 
         const { orderIds, message } = await extractOrderIds(page);
         if (message) this.logger.warn(message);
-        let inserted = 0;
-        for (const orderId of orderIds) {
-          if (
-            upsertDiscoveredOrder(this.db, this.instanceId, {
-              orderId,
-              shopUsername,
-              shopName,
-            })
-          ) {
-            inserted++;
-          }
-        }
-        if (inserted > 0) {
-          this.logger.info(
-            `Menemukan ${inserted} order baru untuk toko ${shopUsername}`,
-          );
-        }
-        const claimed = claimQueuedOrdersForShop(
-          this.db,
-          this.instanceId,
+        await this.completeShopDiscovery(
           shopUsername,
-          (taskId, order) => {
-            this.taskManager.enqueueTask({
-              id: taskId,
-              moduleInstanceId: this.instanceId,
-              type: "processOrder",
-              payload: {
-                orderId: order.orderId,
-                shopUsername: order.shopUsername,
-                shopName: order.shopName,
-              },
-            });
-          },
+          shopName,
+          orderIds,
+          signal,
         );
-        if (claimed.length > 0) {
-          this.logger.info(
-            `Enqueued ${claimed.length} order untuk toko ${shopUsername}`,
-          );
-        }
-        await this.waitForShopOrdersTerminal(shopUsername, signal);
-        if (!this.isSuspended()) {
-          await this.runDueFollowUpsForShop(shopUsername, shopName, signal);
-        }
-        setShopError(this.db, this.instanceId, shopUsername, null);
         return;
       } catch (error) {
         if (signal.aborted) throw error;

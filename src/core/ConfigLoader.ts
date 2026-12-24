@@ -322,6 +322,24 @@ export class ConfigLoader {
         }
       }
 
+      if (m.module === "shopee-subaccount") {
+        if (m.fetch_mode !== undefined && typeof m.fetch_mode !== "boolean") {
+          throw new Error(`[[modules]][${index}].fetch_mode must be a boolean`);
+        }
+        if (m.fetch_reload_shop_time !== undefined) {
+          const reloadTime = m.fetch_reload_shop_time;
+          if (
+            typeof reloadTime !== "number" ||
+            !Number.isFinite(reloadTime) ||
+            reloadTime <= 0
+          ) {
+            throw new Error(
+              `[[modules]][${index}].fetch_reload_shop_time must be a finite number greater than 0 (seconds)`,
+            );
+          }
+        }
+      }
+
       return {
         ...m,
         module: m.module,

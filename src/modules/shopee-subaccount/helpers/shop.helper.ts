@@ -19,6 +19,14 @@ import { isLoginPageVisible } from "./login.helper.js";
 export interface ParsedShop {
   shopUsername: string;
   shopName: string;
+  shopId: number | null;
+}
+
+export function parseShopId(value: unknown): number | null {
+  const text = String(value ?? "").trim();
+  if (!/^\d+$/.test(text)) return null;
+  const parsed = Number(text);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 export async function waitForShopTable(
@@ -56,9 +64,17 @@ export async function readPortalShops(page: Page): Promise<ParsedShop[]> {
       return Array.from(doc.querySelectorAll("table tbody tr"))
         .map((row: any) => {
           const cells = row.querySelectorAll("td");
+          const rawShopId = clean(row.getAttribute("data-row-key"));
+          const numericShopId = /^\d+$/.test(rawShopId)
+            ? Number(rawShopId)
+            : Number.NaN;
           return {
             shopName: clean(cells[0]?.innerText),
             shopUsername: clean(cells[1]?.innerText),
+            shopId:
+              Number.isSafeInteger(numericShopId) && numericShopId > 0
+                ? numericShopId
+                : null,
           };
         })
         .filter((shop: ParsedShop) => shop.shopName && shop.shopUsername);
