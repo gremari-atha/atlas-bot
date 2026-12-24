@@ -24,8 +24,10 @@ import {
   isAccountInfoMatching,
   isInvalidCredentialMessage,
   isVerifyCaptchaUrl,
+  LOGIN_ACCOUNT_SPECIFIC_SELECTOR,
   type LoginOutcome,
   type LoginOutcomeSnapshot,
+  OTP_INPUT_SPECIFIC_SELECTOR,
   type OtpSubmissionOutcome,
   parseOtpResendSeconds,
 } from "../locators/login.js";
@@ -88,16 +90,18 @@ export async function readLoginOutcomeSnapshot(
 export async function isLoginPageVisible(page: Page): Promise<boolean> {
   const snapshot = await readLoginOutcomeSnapshot(page);
   if (snapshot.accountInfoVisible) return false;
-  if (snapshot.otpInputVisible) return true;
+  if (classifyLoginUrl(snapshot.url)) return true;
   if (snapshot.alertText && isInvalidCredentialMessage(snapshot.alertText)) {
     return true;
   }
-  if (classifyLoginUrl(snapshot.url)) return true;
+  // Do not treat generic `.shopee-input__input[type=text]` elements as login
+  // evidence: order/chat pages can contain such inputs while `.account-info`
+  // is still rendering. Only explicit login/OTP controls count here.
   const checks = await Promise.all(
     [
-      getSubaccountLoginInput(page),
+      page.locator(LOGIN_ACCOUNT_SPECIFIC_SELECTOR).first(),
+      page.locator(OTP_INPUT_SPECIFIC_SELECTOR).last(),
       getLoginSubmitButton(page),
-      getOtpInput(page),
       getLoginSubaccountButton(page),
     ].map((locator) =>
       locator

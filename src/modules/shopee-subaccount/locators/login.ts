@@ -23,6 +23,8 @@ export const getOtherAccountLoginButton = (page: Page) =>
     .first();
 
 /** Stable fallback selectors survive raw i18n keys (`sla_*`) after session expiry. */
+export const LOGIN_ACCOUNT_SPECIFIC_SELECTOR =
+  'input[placeholder="Nama/nama sub akun/no. handphone/email"], input[placeholder="sla_login_placeholder_account"], input[name="loginKey"]';
 export const LOGIN_ACCOUNT_SELECTOR =
   'input.shopee-input__input[type="text"], input[placeholder="Nama/nama sub akun/no. handphone/email"], input[placeholder="sla_login_placeholder_account"], input[name="loginKey"]';
 export const LOGIN_PASSWORD_SELECTOR =
@@ -41,6 +43,8 @@ export const getLoginSubmitButton = (page: Page) =>
 export const getLoginAlert = (page: Page) =>
   page.locator('[role="alert"], .shopee-alert, .shopee-input__error').first();
 
+export const OTP_INPUT_SPECIFIC_SELECTOR =
+  'input[placeholder="Kode verifikasi (OTP)"], input[placeholder="sla_placeholder_verification_code_simplify"]';
 export const OTP_INPUT_SELECTOR =
   'input.shopee-input__input[type="text"], input[placeholder="Kode verifikasi (OTP)"], input[placeholder="sla_placeholder_verification_code_simplify"]';
 

@@ -1668,28 +1668,80 @@ export class ShopeeSubaccountModule extends BaseModule {
     signal: AbortSignal,
   ): Promise<void> {
     const url = ORDER_DETAIL_URL(orderId);
-    await this.navigateWithLogin(page, url, phaseLabel, signal);
-    let matched = await waitForAccountInfoMatches(page, shopUsername, 15_000, {
+    const waitOptions = (destination: string, phase: string) => ({
       signal,
       onCaptcha: async () => {
-        await this.handleCaptchaDuringPhase(page, phaseLabel, url, signal);
+        await this.handleCaptchaDuringPhase(page, phase, destination, signal);
       },
       onLoginNeeded: async () => {
-        await this.navigateWithLogin(page, url, phaseLabel, signal);
+        await this.navigateWithLogin(page, destination, phase, signal);
       },
     });
+
+    // A brand new task tab may not have initialized Shopee's active subaccount
+    // state yet. Load Seller Center root first so `.account-info` is populated
+    // before opening the deep order-detail URL.
+    if (!page.url().startsWith("https://seller.shopee.co.id/")) {
+      await this.navigateWithLogin(
+        page,
+        SELLER_HOME_URL,
+        `${phaseLabel}:root`,
+        signal,
+      );
+    }
+    await this.navigateWithLogin(page, url, phaseLabel, signal);
+    let matched = await waitForAccountInfoMatches(
+      page,
+      shopUsername,
+      15_000,
+      waitOptions(url, phaseLabel),
+    );
     if (!matched) {
       await page.reload({ waitUntil: "domcontentloaded" });
       await this.guardPageAfterNavigation(page, phaseLabel, url, signal);
-      matched = await waitForAccountInfoMatches(page, shopUsername, 15_000, {
+      matched = await waitForAccountInfoMatches(
+        page,
+        shopUsername,
+        15_000,
+        waitOptions(url, phaseLabel),
+      );
+    }
+    if (!matched) {
+      // The shared browser context can still be on another shop when a task
+      // tab opens. Re-select the expected shop through /portal/shop, then
+      // retry the order detail page once.
+      this.logger.warn(
+        `${phaseLabel}: info toko ${shopUsername} belum cocok; memilih ulang toko lewat /portal/shop`,
+      );
+      await this.navigateWithLogin(
+        page,
+        PORTAL_SHOP_URL,
+        `${phaseLabel}:portal`,
         signal,
-        onCaptcha: async () => {
-          await this.handleCaptchaDuringPhase(page, phaseLabel, url, signal);
-        },
-        onLoginNeeded: async () => {
+      );
+      const tableReady = await this.ensurePortalTable(
+        page,
+        `${phaseLabel}:portal`,
+        signal,
+      );
+      if (tableReady) {
+        await clickShopDetail(page, shopUsername);
+        const selected = await waitForAccountInfoMatches(
+          page,
+          shopUsername,
+          15_000,
+          waitOptions(PORTAL_SHOP_URL, `${phaseLabel}:portal`),
+        );
+        if (selected) {
           await this.navigateWithLogin(page, url, phaseLabel, signal);
-        },
-      });
+          matched = await waitForAccountInfoMatches(
+            page,
+            shopUsername,
+            15_000,
+            waitOptions(url, phaseLabel),
+          );
+        }
+      }
     }
     await assertCurrentShopOrThrow(page, shopUsername);
   }

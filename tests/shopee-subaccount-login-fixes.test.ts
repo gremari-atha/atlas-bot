@@ -6,6 +6,7 @@ import { Database } from "../src/core/Database.js";
 import { EventBus } from "../src/core/EventBus.js";
 import type { Logger } from "../src/core/Logger.js";
 import { waitAndSelectLanguage } from "../src/modules/shopee-subaccount/helpers/language-selector.helper.js";
+import { isLoginPageVisible } from "../src/modules/shopee-subaccount/helpers/login.helper.js";
 import { classifyOtpSubmissionSnapshot } from "../src/modules/shopee-subaccount/locators/login.js";
 import { ShopeeSubaccountModule } from "../src/modules/shopee-subaccount/ShopeeSubaccountModule.js";
 import type { ModuleConfig } from "../src/types/config.type.js";
@@ -249,6 +250,31 @@ test("waitAndSelectLanguage waits for a delayed dialog and clicks Bahasa Indones
   );
   assert.equal(selectedMissing, false);
   assert.ok(Date.now() - deadline >= 100);
+});
+
+test("generic shopee text input on an order page is not misdetected as login/OTP", async () => {
+  const page = {
+    url: () => "https://seller.shopee.co.id/portal/sale/order/251778199205697",
+    async evaluate() {
+      return false;
+    },
+    locator(selector: string) {
+      const locator = {
+        first: () => locator,
+        last: () => locator,
+        filter: () => locator,
+        async isVisible() {
+          return selector.includes("shopee-input__input");
+        },
+        async textContent() {
+          return "";
+        },
+      };
+      return locator;
+    },
+  };
+
+  assert.equal(await isLoginPageVisible(page as never), false);
 });
 
 test("module stop cancels an active OTP request and clears it from AttentionService memory", async () => {
