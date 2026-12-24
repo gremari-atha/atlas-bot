@@ -6,9 +6,8 @@ import {
 import { ElementNotFoundError } from "../../../types/errors.js";
 import { sleep } from "../../../utils/time.js";
 import {
-  CHAT_SEND_CONFIRM_DELAY_MS,
-  CHAT_SEND_MAX_ATTEMPTS,
   MIN_WAIT_TIME_MS,
+  MINI_CHAT_SEND_SETTLE_MS,
   ORDER_CARD_ID_ATTRIBUTE,
   STATUS_PATTERNS,
 } from "../constants.js";
@@ -439,39 +438,14 @@ export async function sendMiniChatMessage(
   }
   const textarea = getMiniChatTextarea(page);
   await textarea.waitFor({ state: "visible", timeout: 10_000 });
-  const readSidebarText = async () =>
-    (
-      (await getMiniChatPanel(page)
-        .innerText()
-        .catch(() => "")) ?? ""
-    )
-      .replace(/\s+/g, " ")
-      .trim();
-  const beforeText = await readSidebarText();
-  const beforeCount = countOccurrences(beforeText, message);
   await textarea.click();
   await textarea.fill(message);
   if ((await textarea.inputValue()) !== message) {
     throw new Error("Pesan gagal diisi ke textarea mini-chat");
   }
-  for (let attempt = 1; attempt <= CHAT_SEND_MAX_ATTEMPTS; attempt++) {
-    options.signal?.throwIfAborted();
-    await textarea.press("Enter");
-    await sleep(CHAT_SEND_CONFIRM_DELAY_MS, options.signal);
-    const value = await textarea.inputValue().catch(() => message);
-    if (value !== "") continue;
-    const started = Date.now();
-    while (Date.now() - started < 9000) {
-      const afterText = await readSidebarText();
-      const afterCount = countOccurrences(afterText, message);
-      if (afterCount > beforeCount) return;
-      await sleep(350, options.signal);
-    }
-    await textarea.fill(message);
-  }
-  throw new Error(
-    "pesan mini-chat gagal diverifikasi terkirim (isi sidebar tidak berubah)",
-  );
+  options.signal?.throwIfAborted();
+  await textarea.press("Enter");
+  await sleep(MINI_CHAT_SEND_SETTLE_MS, options.signal);
 }
 
 export async function sendOrderChatMessages(

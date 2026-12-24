@@ -33,8 +33,8 @@ export const FETCH_RETRY_MAX_ATTEMPTS = 3;
 export const FETCH_FALLBACK_MAX_CYCLES = 5;
 export const FETCH_ORDER_PAGE_SIZE = 40;
 export const MAX_OTP_ATTEMPTS = 3;
-export const CHAT_SEND_MAX_ATTEMPTS = 3;
 export const CHAT_SEND_CONFIRM_DELAY_MS = 500;
+export const MINI_CHAT_SEND_SETTLE_MS = 3000;
 
 export const SUSPENDED_REASON_CREDENTIAL_INVALID = "credential_invalid";
 export const SUSPENDED_REASON_LOGIN_FAILED = "login_failed";
