@@ -487,16 +487,25 @@ export async function sendOrderChatMessages(
   }
 }
 
+export const SHOP_ASSERT_TIMEOUT_MS = 5_000;
+
 export async function assertCurrentShopOrThrow(
   page: Page,
   shopUsername: string,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<void> {
-  if (!(await isCurrentShop(page, shopUsername))) {
-    const info = await readAccountSubaccountName(page);
-    throw new ShopMismatchError(
-      `Toko aktif "${info.name || info.fullText || "tidak diketahui"}" tidak cocok dengan ${shopUsername}`,
-    );
+  const timeoutMs = options.timeoutMs ?? SHOP_ASSERT_TIMEOUT_MS;
+  const started = Date.now();
+  while (true) {
+    options.signal?.throwIfAborted();
+    if (await isCurrentShop(page, shopUsername)) return;
+    if (Date.now() - started >= timeoutMs) break;
+    await sleep(250, options.signal);
   }
+  const info = await readAccountSubaccountName(page);
+  throw new ShopMismatchError(
+    `Toko aktif "${info.name || info.fullText || "tidak diketahui"}" tidak cocok dengan ${shopUsername}`,
+  );
 }
 
 export function composeOrderMessages(
@@ -602,6 +611,6 @@ export async function refreshOrderList(page: Page) {
       .first()
       .click({ timeout: 2000 });
   } catch {
-    await page.reload();
+    await page.reload({ waitUntil: "domcontentloaded" });
   }
 }

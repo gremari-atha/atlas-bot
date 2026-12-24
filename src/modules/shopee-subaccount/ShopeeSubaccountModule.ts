@@ -126,6 +126,10 @@ import {
   waitForCredentialOutcome,
 } from "./helpers/login.helper.js";
 import {
+  isAbortedNavigationError,
+  isTransientNavigationError,
+} from "./helpers/navigation.helper.js";
+import {
   assertCurrentShopOrThrow,
   checkOrderState,
   composeOrderMessages,
@@ -552,22 +556,29 @@ export class ShopeeSubaccountModule extends BaseModule {
     return page;
   }
 
-  private async safeGoto(
+  protected navigationRetryDelayMs(attempt: number): number {
+    return jitter(400 * attempt);
+  }
+
+  protected orderProcessingRetryDelayMs(attempt: number): number {
+    return jitter(400 * 2 ** (attempt - 1));
+  }
+
+  protected async safeGoto(
     page: Page,
     url: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    const maxAttempts = 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       signal?.throwIfAborted();
       try {
         await page.goto(url, { waitUntil: "domcontentloaded" });
         return;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const navigationAborted =
-          /NS_BINDING_ABORTED|interrupted by another navigation/i.test(message);
-        if (navigationAborted && attempt < 2) {
-          await sleep(400, signal);
+        const navigationAborted = isAbortedNavigationError(error);
+        if (isTransientNavigationError(error) && attempt < maxAttempts) {
+          await sleep(this.navigationRetryDelayMs(attempt), signal);
           continue;
         }
         if (navigationAborted) return;
@@ -1655,7 +1666,13 @@ export class ShopeeSubaccountModule extends BaseModule {
         `Enqueued ${claimed.length} order untuk toko ${shopUsername}`,
       );
     }
+    const orderTaskIds = claimed
+      .map((order) => order.taskId)
+      .filter((taskId): taskId is string => Boolean(taskId));
     await this.waitForShopOrdersTerminal(shopUsername, signal);
+    if (orderTaskIds.length > 0) {
+      await this.waitForTasksTerminal(orderTaskIds, signal);
+    }
     if (!this.isSuspended()) {
       await this.runDueFollowUpsForShop(shopUsername, shopName, signal);
     }
@@ -2036,7 +2053,7 @@ export class ShopeeSubaccountModule extends BaseModule {
   // Order processing task
   // ==========================================================================
 
-  private async prepareOrderPage(
+  protected async prepareOrderPage(
     page: Page,
     orderId: string,
     shopUsername: string,
@@ -2119,7 +2136,7 @@ export class ShopeeSubaccountModule extends BaseModule {
         }
       }
     }
-    await assertCurrentShopOrThrow(page, shopUsername);
+    await assertCurrentShopOrThrow(page, shopUsername, { signal });
   }
 
   async processOrder(task: Task): Promise<void> {
@@ -2181,18 +2198,17 @@ export class ShopeeSubaccountModule extends BaseModule {
       task.signal.addEventListener("abort", abortHandler, { once: true });
 
       const phaseLabel = `processOrder:${orderId}`;
-      await this.prepareOrderPage(
-        page,
-        orderId,
-        expectedShopUsername,
-        phaseLabel,
-        task.signal,
-      );
-
       for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPT; attempt++) {
         try {
           task.signal.throwIfAborted();
           await this.waitIfPaused(task.signal);
+          await this.prepareOrderPage(
+            page,
+            orderId,
+            expectedShopUsername,
+            phaseLabel,
+            task.signal,
+          );
           await this.guardPageAfterNavigation(
             page,
             `${phaseLabel}:order-state`,
@@ -2263,7 +2279,9 @@ export class ShopeeSubaccountModule extends BaseModule {
             ORDER_DETAIL_URL(orderId),
             task.signal,
           );
-          await assertCurrentShopOrThrow(page, expectedShopUsername);
+          await assertCurrentShopOrThrow(page, expectedShopUsername, {
+            signal: task.signal,
+          });
 
           const chatOptions = {
             signal: task.signal,
@@ -2422,20 +2440,14 @@ export class ShopeeSubaccountModule extends BaseModule {
             !task.signal.aborted &&
             !nonRetryError &&
             !(error instanceof ShopMismatchError) &&
+            !(error instanceof LoginSuspendedError) &&
+            !isBrowserDisconnectError(error) &&
             attempt < MAX_RETRY_ATTEMPT
           ) {
             this.logger.warn(
               `${orderId}: Mengulangi proses pesanan (${attempt + 1}/${MAX_RETRY_ATTEMPT}): ${(error as Error).message}`,
             );
-            await sleep(jitter(400 * 2 ** (attempt - 1)), task.signal);
-            await page.reload({ waitUntil: "domcontentloaded" });
-            await this.prepareOrderPage(
-              page,
-              orderId,
-              expectedShopUsername,
-              phaseLabel,
-              task.signal,
-            );
+            await sleep(this.orderProcessingRetryDelayMs(attempt), task.signal);
             continue;
           }
           throw error;
@@ -2461,14 +2473,6 @@ export class ShopeeSubaccountModule extends BaseModule {
       }
       const primaryError =
         error instanceof Error ? error : new Error(String(error));
-      updateOrderStatus(
-        this.db,
-        this.instanceId,
-        orderId,
-        "failed",
-        task.id,
-        primaryError.message,
-      );
       this.logger.error(
         `${orderId}: Gagal memproses pesanan: ${primaryError.message}`,
       );
@@ -2480,14 +2484,23 @@ export class ShopeeSubaccountModule extends BaseModule {
         !(primaryError instanceof ShopMismatchError)
       ) {
         try {
-          await page.reload({ waitUntil: "domcontentloaded" });
+          const fallbackPhase = `processOrder:${orderId}:fallback`;
+          await this.prepareOrderPage(
+            page,
+            orderId,
+            expectedShopUsername,
+            fallbackPhase,
+            task.signal,
+          );
           await this.guardPageAfterNavigation(
             page,
-            `processOrder:${orderId}:fallback`,
+            fallbackPhase,
             ORDER_DETAIL_URL(orderId),
             task.signal,
           );
-          await assertCurrentShopOrThrow(page, expectedShopUsername);
+          await assertCurrentShopOrThrow(page, expectedShopUsername, {
+            signal: task.signal,
+          });
           const fallbackOptions = {
             signal: task.signal,
             onCaptcha: async () => {
@@ -2528,6 +2541,18 @@ export class ShopeeSubaccountModule extends BaseModule {
           );
         }
       }
+      if (task.signal.aborted) {
+        releaseOrderForRetry(this.db, this.instanceId, orderId, task.id);
+        throw error;
+      }
+      updateOrderStatus(
+        this.db,
+        this.instanceId,
+        orderId,
+        "failed",
+        task.id,
+        primaryError.message,
+      );
       throw error;
     } finally {
       if (abortHandler) {

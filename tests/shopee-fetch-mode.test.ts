@@ -520,6 +520,7 @@ async function createModule(
   config: Partial<ModuleConfig> = {},
 ): Promise<{ db: Database; module: FetchModeTestModule }> {
   const db = new Database(":memory:");
+  db.initSystemTables();
   const module = new FetchModeTestModule(db, config);
   await module.setupSchema();
   return { db, module };
