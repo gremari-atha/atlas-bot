@@ -22,10 +22,15 @@ export function runLauncher(options: LauncherOptions): Promise<number> {
     let finished = false;
     let watcher: FSWatcher | undefined;
     let debounce: NodeJS.Timeout | undefined;
+    // A detached Windows worker does not keep the launcher event loop alive
+    // by itself. Keep the launcher referenced while it owns a child so IPC
+    // stays connected and the worker does not mistake launcher exit for stop.
+    const keepAlive = setInterval(() => {}, 60_000);
 
     const finish = (code: number) => {
       if (finished) return;
       finished = true;
+      clearInterval(keepAlive);
       watcher?.close();
       clearTimeout(debounce);
       process.off("message", onMessage);
