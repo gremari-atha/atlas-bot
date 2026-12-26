@@ -263,6 +263,9 @@ export class Application {
           errors.push(error);
         }
       };
+      if (typeof this.taskManager?.saveAllModuleSessions === "function") {
+        await attempt(() => this.taskManager.saveAllModuleSessions());
+      }
       await attempt(() => connectorDrain);
       await attempt(() => this.configUpdate);
       this.logger?.info(`Application ${reason}: draining active work...`);

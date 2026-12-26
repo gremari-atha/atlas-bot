@@ -626,6 +626,29 @@ export class TaskManager {
     return this.enqueueLifecycle(() => this.performShutdown("STOPPING"));
   }
 
+  /**
+   * Best-effort early session checkpoint used before draining active work
+   * during shutdown, while the browser is still likely alive.
+   */
+  async saveAllModuleSessions(): Promise<void> {
+    const errors: unknown[] = [];
+    for (const [instanceId, { instance }] of this.modules) {
+      try {
+        await instance.saveAllSessions();
+      } catch (error) {
+        errors.push(error);
+        this.logger.warn(
+          `Early session save failed for module ${instanceId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    if (errors.length) {
+      throw new AggregateError(errors, "Early module session save failed");
+    }
+  }
+
   async prepareRestart(): Promise<void> {
     return this.enqueueLifecycle(() => this.performShutdown("RESTARTING"));
   }

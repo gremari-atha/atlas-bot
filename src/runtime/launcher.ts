@@ -1,4 +1,4 @@
-import { type ChildProcess, type ForkOptions, fork } from "node:child_process";
+import { type ChildProcess, fork } from "node:child_process";
 import { type FSWatcher, watch } from "node:fs";
 import {
   isControlMessage,
@@ -22,15 +22,10 @@ export function runLauncher(options: LauncherOptions): Promise<number> {
     let finished = false;
     let watcher: FSWatcher | undefined;
     let debounce: NodeJS.Timeout | undefined;
-    // A detached Windows worker does not keep the launcher event loop alive
-    // by itself. Keep the launcher referenced while it owns a child so IPC
-    // stays connected and the worker does not mistake launcher exit for stop.
-    const keepAlive = setInterval(() => {}, 60_000);
 
     const finish = (code: number) => {
       if (finished) return;
       finished = true;
-      clearInterval(keepAlive);
       watcher?.close();
       clearTimeout(debounce);
       process.off("message", onMessage);
@@ -73,18 +68,10 @@ export function runLauncher(options: LauncherOptions): Promise<number> {
 
     const launch = () => {
       restartPending = false;
-      const isWindows = process.platform === "win32";
-      const forkOptions: ForkOptions & { windowsHide?: boolean } = {
+      const worker = fork(options.workerPath, [], {
         execArgv: options.execArgv ?? process.execArgv,
         stdio: ["inherit", "inherit", "inherit", "ipc"],
-        // On Windows, keep the worker (and the Camoucat browser it spawns) out
-        // of the console process group so Ctrl+C only reaches the launcher.
-        // The launcher then stops the worker through IPC, allowing modules to
-        // save session state before the browser is closed.
-        detached: isWindows,
-        windowsHide: isWindows,
-      };
-      const worker = fork(options.workerPath, [], forkOptions);
+      });
       child = worker;
       worker.on("message", (message: unknown) => {
         if (!message || typeof message !== "object" || worker !== child) return;
