@@ -305,6 +305,9 @@ export class ShopeeSubaccountModule extends BaseModule {
     const state = getRuntimeState(this.db, this.instanceId);
     this.suspended = Boolean(state?.suspended_reason);
     if (this.suspended) {
+      this.logger.warn(
+        `Module Shopee dalam mode suspend (alasan: ${state?.suspended_reason ?? "unknown"}, failure_count: ${state?.failure_count ?? 0}); loop order-discovery tidak akan membuka browser sampai suspend dibersihkan`,
+      );
       if (state?.suspended_reason === SUSPENDED_REASON_CREDENTIAL_INVALID) {
         await this.ensureCredentialNotice();
       } else if (state?.suspended_reason === SUSPENDED_REASON_LOGIN_FAILED) {

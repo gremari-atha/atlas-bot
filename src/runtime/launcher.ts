@@ -1,4 +1,4 @@
-import { type ChildProcess, fork } from "node:child_process";
+import { type ChildProcess, type ForkOptions, fork } from "node:child_process";
 import { type FSWatcher, watch } from "node:fs";
 import {
   isControlMessage,
@@ -68,10 +68,18 @@ export function runLauncher(options: LauncherOptions): Promise<number> {
 
     const launch = () => {
       restartPending = false;
-      const worker = fork(options.workerPath, [], {
+      const isWindows = process.platform === "win32";
+      const forkOptions: ForkOptions & { windowsHide?: boolean } = {
         execArgv: options.execArgv ?? process.execArgv,
         stdio: ["inherit", "inherit", "inherit", "ipc"],
-      });
+        // On Windows, keep the worker (and the Camoucat browser it spawns) out
+        // of the console process group so Ctrl+C only reaches the launcher.
+        // The launcher then stops the worker through IPC, allowing modules to
+        // save session state before the browser is closed.
+        detached: isWindows,
+        windowsHide: isWindows,
+      };
+      const worker = fork(options.workerPath, [], forkOptions);
       child = worker;
       worker.on("message", (message: unknown) => {
         if (!message || typeof message !== "object" || worker !== child) return;

@@ -8,6 +8,7 @@ import type { Logger } from "../src/core/Logger.js";
 import {
   claimQueuedOrdersForShop,
   getOrder,
+  setSuspendedState,
   upsertDiscoveredOrder,
 } from "../src/modules/shopee-subaccount/helpers/db.helper.js";
 import {
@@ -431,6 +432,42 @@ test("processOrder keeps order processing while fallback runs and marks failed a
     assert.equal(module.prepareCalls, 4);
     assert.deepEqual(statusDuringFallback, ["processing"]);
     assert.equal(getOrder(db, "shopee-1", "order-fallback")?.status, "failed");
+  } finally {
+    db.close();
+  }
+});
+
+test("module init logs persisted suspend mode after restart", async () => {
+  const db = new Database(":memory:");
+  db.initSystemTables();
+  try {
+    const warnMessages: string[] = [];
+    const captureLogger = {
+      child() {
+        return captureLogger;
+      },
+      debug() {},
+      info() {},
+      warn(message: string) {
+        warnMessages.push(String(message));
+      },
+      error() {},
+    } as unknown as Logger;
+    const module = new RecoveryTestModule(
+      { ...createDeps(db), logger: captureLogger },
+      {},
+    );
+    await module.setupSchema();
+    setSuspendedState(db, "shopee-1", "login_failed");
+    await module.init();
+    assert.equal(
+      warnMessages.some(
+        (message) =>
+          message.includes("mode suspend") && message.includes("login_failed"),
+      ),
+      true,
+    );
+    assert.equal(module.isSuspended(), true);
   } finally {
     db.close();
   }
