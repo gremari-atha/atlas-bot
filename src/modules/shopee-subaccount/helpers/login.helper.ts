@@ -52,7 +52,9 @@ export async function readLoginOutcomeSnapshot(
       .catch(() => false);
   const accountInfoVisible = await safeVisible(getAccountInfo(page));
   const otpInputVisible =
-    !accountInfoVisible && (await safeVisible(getOtpInput(page)));
+    !accountInfoVisible &&
+    ((await safeVisible(page.locator(OTP_INPUT_SPECIFIC_SELECTOR).last())) ||
+      (await safeVisible(getOtpResendButton(page))));
   const captchaModalVisible = await page
     .evaluate(() => {
       const doc = (globalThis as any).document;
