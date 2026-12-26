@@ -3,6 +3,7 @@ import test from "node:test";
 import type { BrowserContext, Page } from "playwright-core";
 import { DEFAULT_TIMEOUT_MS } from "../src/modules/shopee-order/constants.js";
 import { createShopeePage } from "../src/modules/shopee-order/helpers/browser.helper.js";
+import { createShopeeSubaccountPage } from "../src/modules/shopee-subaccount/helpers/browser.helper.js";
 
 function fixture(failRegistration = false) {
   const calls: string[] = [];
@@ -44,4 +45,13 @@ test("failed language handler setup closes only the newly allocated page", async
     /handler registration failed/,
   );
   assert.deepEqual(f.calls, ["page", "timeout", "handler", "close"]);
+});
+
+test("Shopee subaccount pages do not install asset-blocking routes", async () => {
+  const f = fixture();
+  (f.context as unknown as { route: () => void }).route = () => {
+    throw new Error("asset blocking route should not be installed");
+  };
+  assert.equal(await createShopeeSubaccountPage(f.context), f.page);
+  assert.deepEqual(f.calls, ["page", "timeout", "handler"]);
 });
